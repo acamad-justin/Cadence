@@ -650,6 +650,13 @@ export interface ExecutiveDashboardData {
   capacity: MemberCapacitySummary[];
   recentActivity: ActivityEvent[];
   signals: DashboardSignal[];
+  /** Internal optional context for the team endpoint. Never included on normal dashboard reads. */
+  teamContext?: {
+    members: WorkspaceMember[];
+    tasks: TaskListItem[];
+    membershipRoles: Array<{ projectId: string; memberId: string; role: ProjectRole }>;
+    roleAssignments: Array<{ memberId: string; projectId: string; projectKey: string; projectName: string; slotId: string; slotName: string }>;
+  };
 }
 
 export interface MyWorkData {

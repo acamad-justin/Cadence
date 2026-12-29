@@ -1,24 +1,26 @@
 import { z } from 'zod';
 import { buildInbox, type InboxPayload } from '@/domain/inbox';
 import { requireAuthenticatedContext } from '@/lib/auth';
-import { handleApiError, ok, readJsonBody, errorResponse } from '@/lib/http';
+import { handleApiError, ok, timedOk, readJsonBody, errorResponse } from '@/lib/http';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 
 async function itemsForActor(ctx: Awaited<ReturnType<typeof requireAuthenticatedContext>>) {
   if (ctx.actor.workspaceRole === 'viewer') return [];
-  const [work, events] = await Promise.all([ctx.repo.getMyWork(ctx.actor), ctx.repo.listActivity(200)]);
+  const [work, events] = await Promise.all([ctx.repo.getInboxWork ? ctx.repo.getInboxWork(ctx.actor) : ctx.repo.getMyWork(ctx.actor), ctx.repo.listActivity(200)]);
   return buildInbox(work, events);
 }
 export async function GET() {
+  const startedAt = performance.now();
   try {
     const ctx = await requireAuthenticatedContext();
+    const authenticatedAt = performance.now();
     const items = await itemsForActor(ctx);
-    if (ctx.mode === 'demo') return ok<InboxPayload>({ items, readIds: [], readState: 'browser' });
-    if (!items.length) return ok<InboxPayload>({ items, readIds: [], readState: 'server' });
+    if (ctx.mode === 'demo') return timedOk<InboxPayload>({ items, readIds: [], readState: 'browser' }, startedAt, authenticatedAt, ctx.actor);
+    if (!items.length) return timedOk<InboxPayload>({ items, readIds: [], readState: 'server' }, startedAt, authenticatedAt, ctx.actor);
     const db = await createSupabaseServerClient();
     const { data, error } = await db.from('inbox_read_receipts').select('item_key').eq('workspace_id', ctx.actor.workspaceId).eq('member_id', ctx.actor.id).in('item_key', items.map(i=>i.id));
     if (error) return errorResponse(503, 'INBOX_NOT_READY', 'Inbox read receipts are unavailable. Apply the inbox migration before using this feature.');
-    return ok<InboxPayload>({ items, readIds: (data ?? []).map(r => String(r.item_key)), readState:'server' });
+    return timedOk<InboxPayload>({ items, readIds: (data ?? []).map(r => String(r.item_key)), readState:'server' }, startedAt, authenticatedAt, ctx.actor);
   } catch (error) { return handleApiError(error); }
 }
 export async function POST(request: Request) {

@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { calculateMemberCapacity } from '@/domain/capacity';
+import type { InboxWorkData } from '@/domain/inbox';
 import { deriveProjectHealth, getTaskAgeDays, isDueSoon, isTaskAging, isTaskOverdue } from '@/domain/metrics';
 import { slugifyRoleName, wouldCreatePhaseDependencyCycle } from '@/domain/phases';
 import { buildDashboardSignals, buildProjectReadiness } from '@/domain/readiness';
@@ -189,6 +190,21 @@ function mapTask(row: Record<string, unknown>): Task {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
+}
+
+/** Read large RLS-filtered tables in deterministic pages instead of silently accepting PostgREST's row cap. */
+async function readAllRows<T>(query: {
+  range(from: number, to: number): PromiseLike<{ data: T[] | null; error: { message: string; code?: string } | null }>;
+}) {
+  const data: T[] = [];
+  const size = 500;
+  for (let offset = 0; ; offset += size) {
+    const result = await query.range(offset, offset + size - 1);
+    if (result.error) return { data: [] as T[], error: result.error };
+    const batch = result.data ?? [];
+    data.push(...batch);
+    if (batch.length < size) return { data, error: null };
+  }
 }
 
 /**
@@ -516,13 +532,25 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     });
   }
 
-  public async listProjects(actor: WorkspaceMember): Promise<ProjectSummary[]> {
+  /** Fetch the planning inputs once per read, rather than querying each project in series. */
+  private async loadProjectPortfolio(actor: WorkspaceMember, projectId?: string) {
     const now = new Date();
-    const [projectsRes, tasksRes, milestonesRes, pmRes] = await Promise.all([
-      this.client.from('projects').select('*').order('created_at'),
-      this.client.from('tasks').select('*'),
-      this.client.from('milestones').select('*').order('target_date'),
-      this.client.from('project_members').select('project_id, member_id, project_role'),
+    const membersPromise = this.listMembers();
+    let projectsQuery = this.client.from('projects').select('*').order('created_at').order('id');
+    let tasksQuery = this.client.from('tasks').select('*').order('due_date').order('id');
+    let milestonesQuery = this.client.from('milestones').select('*').order('target_date').order('id');
+    let membershipQuery = this.client.from('project_members').select('project_id, member_id, project_role, created_at').order('project_id').order('member_id');
+    if (projectId) {
+      projectsQuery = projectsQuery.eq('id', projectId);
+      tasksQuery = tasksQuery.eq('project_id', projectId);
+      milestonesQuery = milestonesQuery.eq('project_id', projectId);
+      membershipQuery = membershipQuery.eq('project_id', projectId);
+    }
+    const [projectsRes, tasksRes, milestonesRes, pmRes, allPhases, allRoleSlots, allMembers] = await Promise.all([
+      readAllRows(projectsQuery), readAllRows(tasksQuery), readAllRows(milestonesQuery), readAllRows(membershipQuery),
+      this.loadProjectPhases(projectId),
+      this.loadProjectRoleSlots(projectId, membersPromise),
+      membersPromise,
     ]);
     this.throwOnError(projectsRes.error);
     this.throwOnError(tasksRes.error);
@@ -532,6 +560,18 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     const allTasks = (tasksRes.data ?? []).map((r) => mapTask(r as Record<string, unknown>));
     const allMilestones = (milestonesRes.data ?? []).map((r) => mapMilestone(r as Record<string, unknown>));
 
+    const phasesByProject = new Map<string, ProjectPhaseSummary[]>();
+    const roleSlotsByProject = new Map<string, ProjectRoleSlot[]>();
+    for (const phase of allPhases) {
+      const list = phasesByProject.get(phase.projectId) ?? [];
+      list.push(phase);
+      phasesByProject.set(phase.projectId, list);
+    }
+    for (const slot of allRoleSlots) {
+      const list = roleSlotsByProject.get(slot.projectId) ?? [];
+      list.push(slot);
+      roleSlotsByProject.set(slot.projectId, list);
+    }
     const out: ProjectSummary[] = [];
     for (const raw of projectsRes.data ?? []) {
       const p = mapProject(raw as Record<string, unknown>);
@@ -539,10 +579,8 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       const pMilestones = allMilestones.filter((m) => m.projectId === p.id);
       const members = (pmRes.data ?? []).filter((pm) => String(pm.project_id) === p.id);
       const actorRow = members.find((pm) => String(pm.member_id) === actor.id);
-      const [phases, roleSlots] = await Promise.all([
-        this.listProjectPhases(p.id),
-        this.listProjectRoleSlots(p.id),
-      ]);
+      const phases = phasesByProject.get(p.id) ?? [];
+      const roleSlots = roleSlotsByProject.get(p.id) ?? [];
       const incompletePhaseCount = phases.filter((ph) => ph.status !== 'completed').length;
       const activePhases = phases
         .filter((ph) => ph.status === 'active' || ph.status === 'blocked' || (ph.totalTasks > 0 && ph.doneTasks < ph.totalTasks))
@@ -580,26 +618,27 @@ export class SupabaseCadenceRepository implements CadenceRepository {
         readiness,
       });
     }
-    return out;
+    return { projects: out, phasesByProject, roleSlotsByProject, rawTasks: allTasks, milestones: allMilestones, members: allMembers, pmRows: pmRes.data ?? [] };
   }
 
-  public async getExecutiveDashboard(actor: WorkspaceMember): Promise<ExecutiveDashboardData> {
+  public async listProjects(actor: WorkspaceMember): Promise<ProjectSummary[]> {
+    return (await this.loadProjectPortfolio(actor)).projects;
+  }
+
+  public async getExecutiveDashboard(actor: WorkspaceMember, includeTeamData = false): Promise<ExecutiveDashboardData> {
     const now = new Date();
-    const [workspace, projects, members, tasksRes, supRes, depRes, pmRes, recentActivity] = await Promise.all([
+    const [workspace, portfolio, supRes, depRes, recentActivity, coverageRes, extensionRes] = await Promise.all([
       this.getWorkspace(),
-      this.listProjects(actor),
-      this.listMembers(),
-      this.client.from('tasks').select('*').order('due_date'),
+      this.loadProjectPortfolio(actor),
       this.client.from('task_supporters').select('task_id, member_id'),
       this.client.from('task_dependencies').select('task_id, depends_on_task_id'),
-      this.client.from('project_members').select('project_id, member_id, project_role'),
       this.listActivity(20),
+      this.client.from('activity_events').select('task_id, summary, created_at').eq('action', 'coverage_requested').not('task_id', 'is', null).order('created_at', { ascending: false }).limit(50),
+      this.client.from('task_extension_requests').select('*').eq('status', 'pending').order('created_at'),
     ]);
-    this.throwOnError(tasksRes.error);
     this.throwOnError(supRes.error);
     this.throwOnError(depRes.error);
-    this.throwOnError(pmRes.error);
-    const rawTasks = (tasksRes.data ?? []).map((r) => mapTask(r as Record<string, unknown>));
+    const { projects, members, rawTasks, phasesByProject, roleSlotsByProject, pmRows } = portfolio;
     const enriched = await this.enrichTasks(rawTasks);
     const taskMap = new Map(enriched.map((t) => [t.id, t]));
     const projectMap = new Map(projects.map((p) => [p.id, p]));
@@ -642,18 +681,10 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       if (waitingOn.length > 0) dependencyRisks.push({ task: t, waitingOn });
     }
 
-    const phasesByProject = new Map<string, ProjectPhaseSummary[]>();
-    const roleSlotsByProject = new Map<string, ProjectRoleSlot[]>();
-    for (const p of projects) {
-      const [ph, rs] = await Promise.all([this.listProjectPhases(p.id), this.listProjectRoleSlots(p.id)]);
-      phasesByProject.set(p.id, ph);
-      roleSlotsByProject.set(p.id, rs);
-    }
-
     const capacity = members
       .filter((m) => m.workspaceRole !== 'viewer')
       .map((member) => {
-        const roles = (pmRes.data ?? [])
+        const roles = pmRows
           .filter((pm) => String(pm.member_id) === member.id)
           .map((pm) => {
             const pid = String(pm.project_id);
@@ -686,13 +717,6 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       actorCanManageWorkspace: actor.workspaceRole === 'admin' || actor.workspaceRole === 'lead',
     });
 
-    const coverageRes = await this.client
-      .from('activity_events')
-      .select('task_id, summary, created_at')
-      .eq('action', 'coverage_requested')
-      .not('task_id', 'is', null)
-      .order('created_at', { ascending: false })
-      .limit(50);
     if (!coverageRes.error) {
       const seenCov = new Set<string>();
       for (const row of coverageRes.data ?? []) {
@@ -701,7 +725,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
         seenCov.add(tid);
         const task = taskMap.get(tid);
         if (!task || task.status === 'done' || (task.reviewerId && task.qaOwnerId)) continue;
-        const projRole = (pmRes.data ?? []).find((pm) => pm.project_id === task.projectId && pm.member_id === actor.id)?.project_role as ProjectRole | undefined;
+        const projRole = pmRows.find((pm) => pm.project_id === task.projectId && pm.member_id === actor.id)?.project_role as ProjectRole | undefined;
         signals.unshift({
           id: `coverage-${tid}`,
           severity: 'high',
@@ -722,12 +746,11 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       }
     }
 
-    const extensionRes = await this.client.from('task_extension_requests').select('*').eq('status', 'pending').order('created_at');
     // Deployments awaiting migration 009 should retain the rest of the dashboard.
     if (extensionRes.error && !['42P01', 'PGRST205'].includes(extensionRes.error.code)) this.throwOnError(extensionRes.error);
     for (const request of (extensionRes.data ?? []).map(mapTaskExtension)) {
       const task = taskMap.get(request.taskId);
-      const projectRole = (pmRes.data ?? []).find((pm) => pm.project_id === task?.projectId && pm.member_id === actor.id)?.project_role as ProjectRole | undefined;
+      const projectRole = pmRows.find((pm) => pm.project_id === task?.projectId && pm.member_id === actor.id)?.project_role as ProjectRole | undefined;
       if (!task || !canDecideExtension(task, actor, projectRole ?? null, request)) continue;
       signals.unshift({
         id: `extension-${request.id}`,
@@ -773,18 +796,61 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       capacity,
       recentActivity,
       signals,
+      ...(includeTeamData ? { teamContext: {
+        members,
+        tasks: enriched,
+        membershipRoles: pmRows.map(pm => ({ projectId: String(pm.project_id), memberId: String(pm.member_id), role: String(pm.project_role) as ProjectRole })),
+        roleAssignments: projects.flatMap(project => (roleSlotsByProject.get(project.id) ?? []).flatMap(slot =>
+          slot.assignees.map(member => ({ memberId: member.id, projectId: project.id, projectKey: project.key, projectName: project.name, slotId: slot.id, slotName: slot.name })))),
+      }} : {}),
     };
+  }
+
+  public async getInboxWork(actor: WorkspaceMember): Promise<InboxWorkData> {
+    // Inbox needs only basic task state and eligible extension decisions, not enriched cards or capacity.
+    const [tasksRes, projectsRes, memberships, extensions] = await Promise.all([
+      readAllRows(this.client.from('tasks').select('*').eq('workspace_id', actor.workspaceId).order('id')),
+      this.client.from('projects').select('id, key').eq('workspace_id', actor.workspaceId),
+      this.client.from('project_members').select('project_id, project_role').eq('member_id', actor.id),
+      this.client.from('task_extension_requests').select('*').eq('status', 'pending').order('created_at'),
+    ]);
+    this.throwOnError(tasksRes.error);
+    this.throwOnError(projectsRes.error);
+    this.throwOnError(memberships.error);
+    if (extensions.error && !['42P01', 'PGRST205'].includes(extensions.error.code)) this.throwOnError(extensions.error);
+    const tasks = (tasksRes.data ?? []).map(row => mapTask(row as Record<string, unknown>));
+    const byId = new Map(tasks.map(task => [task.id, task]));
+    const projectKeys = new Map((projectsRes.data ?? []).map(p => [String(p.id), String(p.key)]));
+    const roles = new Map((memberships.data ?? []).map(pm => [String(pm.project_id), String(pm.project_role) as ProjectRole]));
+    const pendingExtensionDecisions: InboxWorkData['pendingExtensionDecisions'] = [];
+    for (const req of (extensions.data ?? []).map(mapTaskExtension)) {
+      const task = byId.get(req.taskId);
+      if (!task || !canDecideExtension(task, actor, roles.get(task.projectId) ?? null, req)) continue;
+      pendingExtensionDecisions.push({ taskId: task.id, taskKey: task.key, taskTitle: task.title,
+        projectId: task.projectId, projectKey: projectKeys.get(task.projectId) ?? task.key.split('-')[0] ?? 'TASK',
+        requesterName: req.requesterName, originalDueDate: req.originalDueDate, proposedDueDate: req.proposedDueDate,
+        reason: req.reason, createdAt: req.createdAt });
+    }
+    return { member: actor, myTasks: tasks.filter(t => t.status !== 'done' && t.primaryOwnerId === actor.id),
+      reviewQueue: tasks.filter(t => t.status === 'review' && t.reviewerId === actor.id),
+      qaQueue: tasks.filter(t => t.status === 'qa' && t.qaOwnerId === actor.id),
+      blockersOwned: tasks.filter(t => t.status !== 'done' && t.isBlocked && t.blockerOwnerId === actor.id),
+      pendingExtensionDecisions };
   }
 
   public async getMyWork(actor: WorkspaceMember): Promise<MyWorkData> {
     const now = new Date();
-    const [projects, tasksRes, supRes, pmRes, checkinsRes] = await Promise.all([
-      this.listProjects(actor),
+    const [projectsRes, tasksRes, supRes, pmRes, checkinsRes, roleAssignments, extRes] = await Promise.all([
+      this.client.from('projects').select('id, key, name'),
       this.client.from('tasks').select('*').order('due_date'),
       this.client.from('task_supporters').select('task_id, member_id'),
       this.client.from('project_members').select('project_id, member_id, project_role').eq('member_id', actor.id),
       this.client.from('task_checkins').select('*').eq('author_member_id', actor.id).order('created_at', { ascending: false }).limit(10),
+      this.listRoleSlotAssignmentsByMember(),
+      this.client.from('task_extension_requests').select('*').eq('status', 'pending').order('created_at'),
     ]);
+    this.throwOnError(projectsRes.error);
+    const projects = (projectsRes.data ?? []).map(p => ({ id: String(p.id), key: String(p.key), name: String(p.name) }));
     this.throwOnError(tasksRes.error);
     this.throwOnError(supRes.error);
     this.throwOnError(pmRes.error);
@@ -804,7 +870,6 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       }
       set.add(String(s.task_id));
     }
-    const roleAssignments = await this.listRoleSlotAssignmentsByMember();
     const actorSlots = roleAssignments[actor.id] ?? [];
     const roles = (pmRes.data ?? [])
       .map((pm) => {
@@ -820,7 +885,6 @@ export class SupabaseCadenceRepository implements CadenceRepository {
 
     const pendingExtensionDecisions: MyWorkData['pendingExtensionDecisions'] = [];
     const myPendingExtensionTaskIds: string[] = [];
-    const extRes = await this.client.from('task_extension_requests').select('*').eq('status', 'pending').order('created_at');
     if (!extRes.error) {
       for (const req of (extRes.data ?? []).map(mapTaskExtension)) {
         const task = taskMap.get(req.taskId);
@@ -898,30 +962,21 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   }
 
   public async getProjectWorkspace(projectId: string, actor: WorkspaceMember): Promise<ProjectWorkspaceData | null> {
-    const project = (await this.listProjects(actor)).find((p) => p.id === projectId);
-    if (!project) return null;
-
-    const [pmRes, milestonesRes, tasksRes, allWorkspaceMembers, actRes] = await Promise.all([
-      this.client.from('project_members').select('*').eq('project_id', projectId),
-      this.client.from('milestones').select('*').eq('project_id', projectId).order('target_date'),
-      this.client.from('tasks').select('*').eq('project_id', projectId).order('due_date'),
-      this.listMembers(),
+    const [portfolio, actRes] = await Promise.all([
+      this.loadProjectPortfolio(actor, projectId),
       this.client.from('activity_events').select('*').eq('project_id', projectId).order('created_at', { ascending: false }).limit(30),
     ]);
-    this.throwOnError(pmRes.error);
-    this.throwOnError(milestonesRes.error);
-    this.throwOnError(tasksRes.error);
+    const project = portfolio.projects.find(p => p.id === projectId);
+    if (!project) return null;
     this.throwOnError(actRes.error);
+    const { members: allWorkspaceMembers, rawTasks } = portfolio;
     const memberMap = new Map(allWorkspaceMembers.map((m) => [m.id, m]));
-    const rawTasks = (tasksRes.data ?? []).map((r) => mapTask(r as Record<string, unknown>));
     const tasks = await this.enrichTasks(rawTasks);
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
 
-    const [roleSlots, phases] = await Promise.all([
-      this.listProjectRoleSlots(projectId),
-      this.listProjectPhases(projectId),
-    ]);
-    const members: ProjectMember[] = (pmRes.data ?? [])
+    const roleSlots = portfolio.roleSlotsByProject.get(projectId) ?? [];
+    const phases = portfolio.phasesByProject.get(projectId) ?? [];
+    const members: ProjectMember[] = portfolio.pmRows
       .map((pm) => {
         const member = memberMap.get(String(pm.member_id));
         if (!member) return null;
@@ -939,8 +994,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       })
       .filter((x): x is ProjectMember => Boolean(x));
 
-    const milestones = (milestonesRes.data ?? []).map((raw) => {
-      const ms = mapMilestone(raw as Record<string, unknown>);
+    const milestones = portfolio.milestones.map((ms) => {
       const mTasks = rawTasks.filter((t) => t.milestoneId === ms.id);
       return {
         ...ms,
@@ -1117,25 +1171,26 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   }
 
   public async listProjectRoleSlots(projectId: string): Promise<ProjectRoleSlot[]> {
-    const [slotsRes, assignRes, tasksRes, phasesRes] = await Promise.all([
-      this.client.from('project_role_slots').select('*').eq('project_id', projectId).order('display_order'),
-      this.client
-        .from('project_role_assignments')
-        .select('role_slot_id, member_id')
-        .eq('project_id', projectId),
-      this.client
-        .from('tasks')
-        .select('id, key, title, responsible_role_id, primary_owner_id, phase_id, status')
-        .eq('project_id', projectId)
-        .not('responsible_role_id', 'is', null),
-      this.client.from('project_phases').select('id, title').eq('project_id', projectId),
-    ]);
+    return this.loadProjectRoleSlots(projectId);
+  }
+
+  private async loadProjectRoleSlots(projectId?: string, membersPromise = this.listMembers()): Promise<ProjectRoleSlot[]> {
+    let slots = this.client.from('project_role_slots').select('*').order('display_order').order('id');
+    let assignments = this.client.from('project_role_assignments').select('role_slot_id, member_id').order('role_slot_id').order('member_id');
+    let tasks = this.client.from('tasks').select('id, key, title, responsible_role_id, primary_owner_id, phase_id, status').not('responsible_role_id', 'is', null).order('id');
+    let phases = this.client.from('project_phases').select('id, title').order('id');
+    if (projectId) {
+      slots = slots.eq('project_id', projectId);
+      assignments = assignments.eq('project_id', projectId);
+      tasks = tasks.eq('project_id', projectId);
+      phases = phases.eq('project_id', projectId);
+    }
+    const [slotsRes, assignRes, tasksRes, phasesRes, members] = await Promise.all([readAllRows(slots), readAllRows(assignments), readAllRows(tasks), readAllRows(phases), membersPromise]);
     this.throwOnError(slotsRes.error);
     this.throwOnError(assignRes.error);
     this.throwOnError(tasksRes.error);
     this.throwOnError(phasesRes.error);
 
-    const members = await this.listMembers();
     const memberMap = new Map(members.map((m) => [m.id, m]));
     const phaseMap = new Map((phasesRes.data ?? []).map((p) => [String(p.id), String(p.title)]));
     const assignBySlot = new Map<string, ProjectRoleSlot['assignees']>();
@@ -1330,10 +1385,18 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   }
 
   public async listProjectPhases(projectId: string): Promise<ProjectPhaseSummary[]> {
+    return this.loadProjectPhases(projectId);
+  }
+
+  private async loadProjectPhases(projectId?: string): Promise<ProjectPhaseSummary[]> {
+    let phases = this.client.from('project_phases').select('*').order('display_order').order('id');
+    let tasks = this.client.from('tasks').select('phase_id, status, is_blocked, primary_owner_id').not('phase_id', 'is', null).order('id');
+    if (projectId) {
+      phases = phases.eq('project_id', projectId);
+      tasks = tasks.eq('project_id', projectId);
+    }
     const [phasesRes, tasksRes, depsRes] = await Promise.all([
-      this.client.from('project_phases').select('*').eq('project_id', projectId).order('display_order'),
-      this.client.from('tasks').select('phase_id, status, is_blocked, primary_owner_id').eq('project_id', projectId).not('phase_id', 'is', null),
-      this.client.from('project_phase_dependencies').select('phase_id, depends_on_phase_id'),
+      readAllRows(phases), readAllRows(tasks), readAllRows(this.client.from('project_phase_dependencies').select('phase_id, depends_on_phase_id').order('phase_id').order('depends_on_phase_id')),
     ]);
     this.throwOnError(phasesRes.error);
     this.throwOnError(tasksRes.error);
@@ -1580,10 +1643,8 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   public async getTaskDetail(taskId: string, actor: WorkspaceMember): Promise<TaskDetail | null> {
     const raw = await this.getTaskById(taskId);
     if (!raw) return null;
-    const [base] = await this.enrichTasks([raw]);
-    if (!base) return null;
-
-    const [depsRes, revDepsRes, linksRes, checkinsRes, actRes, workflowRes, members, projectsRes] = await Promise.all([
+    const [baseList, depsRes, revDepsRes, linksRes, checkinsRes, actRes, workflowRes, members, projectsRes, pmMembersResponse, projRes, roleSlots] = await Promise.all([
+      this.enrichTasks([raw]),
       this.client.from('task_dependencies').select('depends_on_task_id').eq('task_id', taskId),
       this.client.from('task_dependencies').select('task_id').eq('depends_on_task_id', taskId),
       this.client.from('task_links').select('*').eq('task_id', taskId).order('created_at', { ascending: false }),
@@ -1592,7 +1653,12 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       this.client.from('activity_events').select('*').eq('task_id', taskId).in('action', ['status_changed', 'review_approved', 'review_changes_requested', 'qa_passed', 'qa_rejected']).order('created_at', { ascending: false }).limit(50),
       this.listMembers(),
       this.client.from('projects').select('id, name, key'),
+      this.client.from('project_members').select('member_id, project_role').eq('project_id', raw.projectId),
+      this.client.from('projects').select('require_review_evidence').eq('id', raw.projectId).maybeSingle(),
+      this.listProjectRoleSlots(raw.projectId),
     ]);
+    const [base] = baseList;
+    if (!base) return null;
     this.throwOnError(depsRes.error);
     this.throwOnError(revDepsRes.error);
     this.throwOnError(linksRes.error);
@@ -1630,16 +1696,13 @@ export class SupabaseCadenceRepository implements CadenceRepository {
 
     const dependencies = depIds.map((id) => refMap.get(id)).filter((x): x is TaskDependencyRef => Boolean(x));
     const dependents = revIds.map((id) => refMap.get(id)).filter((x): x is TaskDependencyRef => Boolean(x));
-    const role = await this.getProjectRole(raw.projectId, actor.id);
+    const { data: pmMembersRes, error: pmMembersErr } = pmMembersResponse;
+    this.throwOnError(pmMembersErr);
+    this.throwOnError(projRes.error);
+    const roleRow = (pmMembersRes ?? []).find(pm => String(pm.member_id) === actor.id);
+    const role = roleRow ? String(roleRow.project_role) as ProjectRole : null;
     const supporterIds = base.supporters.map((s) => s.id);
     const canEdit = canMutateProjectTasks(actor, role !== null);
-
-    const [{ data: pmMembersRes, error: pmMembersErr }, projRes, roleSlots] = await Promise.all([
-      this.client.from('project_members').select('member_id, project_role').eq('project_id', raw.projectId),
-      this.client.from('projects').select('require_review_evidence').eq('id', raw.projectId).maybeSingle(),
-      this.listProjectRoleSlots(raw.projectId),
-    ]);
-    this.throwOnError(pmMembersErr);
     const projectRequireReviewEvidence = Boolean((projRes.data as Record<string, unknown> | null)?.require_review_evidence);
     const projectMembers = (pmMembersRes ?? [])
       .map((pm) => {

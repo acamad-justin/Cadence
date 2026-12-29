@@ -100,7 +100,7 @@ export function SetupWizard({
   const loadTeam = useCallback(async () => {
     if (!hasWorkspace) return;
     try {
-      const data = await apiRequest<{ members: WorkspaceMember[]; invitations: WorkspaceInvitation[] }>('/api/team');
+      const data = await apiRequest<{ members: WorkspaceMember[]; invitations: WorkspaceInvitation[] }>('/api/team?view=directory');
       setMembers(data.members);
       setInvitations(data.invitations);
     } catch {

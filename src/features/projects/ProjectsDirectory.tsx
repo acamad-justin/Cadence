@@ -2,11 +2,12 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 
 import { PROJECT_ROLE_LABELS, PROJECT_LIFECYCLE_LABELS, PROJECT_HEALTH_LABELS, type ProjectSummary } from '@/domain/types';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { DemoTag, HealthBadge } from '@/components/ui/Badges';
 import { CadenceProgressRail } from '@/components/ui/CadenceMark';
 import { PlusIcon } from '@/components/ui/Icons';
@@ -21,10 +22,9 @@ function roleLabel(project: ProjectSummary) {
 
 export function ProjectsDirectory() {
   const router = useRouter();
-  const { session, dataVersion, notifyDataChanged } = useSession();
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { session, notifyDataChanged, prefetchNavigation } = useSession();
+  const { data: projectData, loading, error, load } = useWorkspaceResource<ProjectSummary[]>('/api/projects');
+  const projects = useMemo(() => projectData ?? [], [projectData]);
 
   const canCreate =
     session?.actor?.workspaceRole === 'admin' || session?.actor?.workspaceRole === 'lead';
@@ -79,37 +79,7 @@ export function ProjectsDirectory() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const list = await apiRequest<ProjectSummary[]>('/api/projects');
-      setProjects(list);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load projects.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<ProjectSummary[]>('/api/projects')
-      .then((list) => {
-        if (!active) return;
-        setError(null);
-        setProjects(list);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load projects.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataVersion]);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -209,7 +179,7 @@ export function ProjectsDirectory() {
                     <tr key={p.id}>
                       <td>
                         <div className="flex items-center gap-2">
-                          <Link href={`/projects/${p.id}`} className="font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
+                          <Link href={`/projects/${p.id}`} onMouseEnter={() => prefetchNavigation(`/projects/${p.id}`)} onFocus={() => prefetchNavigation(`/projects/${p.id}`)} onTouchStart={() => prefetchNavigation(`/projects/${p.id}`)} className="font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
                             <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
                               {p.key}
                             </span>
@@ -251,7 +221,7 @@ export function ProjectsDirectory() {
               return (
                 <li key={p.id} className="p-3.5 space-y-1.5">
                   <div className="flex items-start justify-between gap-2">
-                    <Link href={`/projects/${p.id}`} className="text-sm font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
+                    <Link href={`/projects/${p.id}`} onMouseEnter={() => prefetchNavigation(`/projects/${p.id}`)} onFocus={() => prefetchNavigation(`/projects/${p.id}`)} onTouchStart={() => prefetchNavigation(`/projects/${p.id}`)} className="text-sm font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
                       <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
                         {p.key}
                       </span>

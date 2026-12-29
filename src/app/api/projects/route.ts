@@ -1,12 +1,14 @@
 import { createProjectSchema } from '@/domain/schemas';
 import { requireAuthenticatedContext } from '@/lib/auth';
-import { created, handleApiError, ok, readJsonBody } from '@/lib/http';
+import { created, handleApiError, timedOk, readJsonBody } from '@/lib/http';
 
 export async function GET() {
+  const startedAt = performance.now();
   try {
     const { repo, actor } = await requireAuthenticatedContext();
+    const authenticatedAt = performance.now();
     const projects = await repo.listProjects(actor);
-    return ok(projects);
+    return timedOk(projects, startedAt, authenticatedAt, actor);
   } catch (error) {
     return handleApiError(error);
   }

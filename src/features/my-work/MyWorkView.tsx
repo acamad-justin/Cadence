@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 
 import { formatEstimate } from '@/domain/phases';
 import { canActOnApproval, compareWorkTasks, isOverdueDate, rankDependencyAwareActions, recommendWorkAction, type WorkAction } from '@/domain/work-priority';
@@ -13,6 +13,7 @@ import {
 } from '@/domain/types';
 import { apiRequest, formatRelativeTime, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { BlockedBadge, LoadBandBadge, PriorityBadge, StatusBadge } from '@/components/ui/Badges';
 import { ChevronDownIcon } from '@/components/ui/Icons';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
@@ -40,10 +41,8 @@ function waitingReason(task: TaskListItem, memberId: string): string {
 }
 
 export function MyWorkView() {
-  const { dataVersion, notifyDataChanged, openTask } = useSession();
-  const [data, setData] = useState<MyWorkData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { notifyDataChanged, openTask } = useSession();
+  const { data, loading, error, load } = useWorkspaceResource<MyWorkData>('/api/my-work');
 
   const [editAvailOpen, setEditAvailOpen] = useState(false);
   const [capacityOpen, setCapacityOpen] = useState(false);
@@ -68,43 +67,7 @@ export function MyWorkView() {
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [completedOpen, setCompletedOpen] = useState(false);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const payload = await apiRequest<MyWorkData>('/api/my-work');
-      setData(payload);
-      setAvailabilityStatus(payload.member.availabilityStatus);
-      setWeeklyHours(String(payload.member.weeklyCapacityHours));
-      setAvailabilityNote(payload.member.availabilityNote);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load My Work.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<MyWorkData>('/api/my-work')
-      .then((payload) => {
-        if (!active) return;
-        setError(null);
-        setData(payload);
-        setAvailabilityStatus(payload.member.availabilityStatus);
-        setWeeklyHours(String(payload.member.weeklyCapacityHours));
-        setAvailabilityNote(payload.member.availabilityNote);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load My Work.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataVersion]);
 
   const waitingIds = useMemo(() => new Set(data?.waitingFor.map((t) => t.id) ?? []), [data]);
   const pendingExtensionIdSet = useMemo(() => new Set(data?.myPendingExtensionTaskIds ?? []), [data]);
@@ -309,7 +272,7 @@ export function MyWorkView() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setEditAvailOpen((v) => !v)}
+              onClick={() => { if (!editAvailOpen && data) { setAvailabilityStatus(data.member.availabilityStatus); setWeeklyHours(String(data.member.weeklyCapacityHours)); setAvailabilityNote(data.member.availabilityNote); } setEditAvailOpen((v) => !v); }}
               className="font-medium underline cadence-tap-target"
               style={{ color: 'var(--accent-text)' }}
               aria-expanded={editAvailOpen}

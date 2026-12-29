@@ -12,7 +12,11 @@ export class ApiClientError extends Error {
   }
 }
 
-export async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
+export function actorResourceScope(actor: { workspaceId: string; id: string; workspaceRole: string } | null | undefined) {
+  return actor ? [actor.workspaceId, actor.id, actor.workspaceRole].join(':') : null;
+}
+
+export async function apiRequest<T>(url: string, init?: RequestInit, expectedScope?: string): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -37,10 +41,17 @@ export async function apiRequest<T>(url: string, init?: RequestInit): Promise<T>
     );
   }
 
+  if (expectedScope && response.headers.get('X-Cadence-Scope') !== expectedScope) {
+    throw new ApiClientError(409, 'SESSION_CHANGED', 'Your workspace session changed. Refreshing permissions.');
+  }
+
   if (!payload || !('data' in payload)) {
     throw new ApiClientError(500, 'INVALID_RESPONSE', 'Server returned an unexpected response.');
   }
 
+  if (typeof window !== 'undefined' && init?.method && !['GET', 'HEAD'].includes(init.method.toUpperCase())) {
+    window.dispatchEvent(new CustomEvent('cadence:mutation', { detail: url }));
+  }
   return payload.data as T;
 }
 

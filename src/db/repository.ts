@@ -1,4 +1,5 @@
 import type { TaskExtensionState, CreateExtensionInput, DecideExtensionInput } from '@/domain/extensions';
+import type { InboxWorkData } from '@/domain/inbox';
 import type {
   ActivityEvent,
   AvailabilityStatus,
@@ -198,8 +199,9 @@ export interface CadenceRepository {
   getProjectRolesForMember(memberId: string): Promise<Record<string, ProjectRole>>;
   getProjectRole(projectId: string, memberId: string): Promise<ProjectRole | null>;
 
-  getExecutiveDashboard(actor: WorkspaceMember): Promise<ExecutiveDashboardData>;
+  getExecutiveDashboard(actor: WorkspaceMember, includeTeamData?: boolean): Promise<ExecutiveDashboardData>;
   getMyWork(actor: WorkspaceMember): Promise<MyWorkData>;
+  getInboxWork?(actor: WorkspaceMember): Promise<InboxWorkData>;
 
   listProjects(actor: WorkspaceMember): Promise<ProjectSummary[]>;
   getProjectWorkspace(projectId: string, actor: WorkspaceMember): Promise<ProjectWorkspaceData | null>;

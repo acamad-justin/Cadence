@@ -1,4 +1,13 @@
-import type { ActivityEvent, MyWorkData, TaskListItem } from './types';
+import type { ActivityEvent, MyWorkData, Task, WorkspaceMember } from './types';
+
+export interface InboxWorkData {
+  member: WorkspaceMember;
+  myTasks: Task[];
+  reviewQueue: Task[];
+  qaQueue: Task[];
+  blockersOwned: Task[];
+  pendingExtensionDecisions: MyWorkData['pendingExtensionDecisions'];
+}
 
 export type InboxCategory = 'assignment' | 'review' | 'qa' | 'blocker' | 'extension' | 'deadline';
 export interface InboxItem {
@@ -18,12 +27,12 @@ export interface InboxPayload {
   readState: 'server' | 'browser';
 }
 
-export function buildInbox(work: MyWorkData, activity: ActivityEvent[], localeDate = new Date().toISOString().slice(0, 10)): InboxItem[] {
+export function buildInbox(work: InboxWorkData, activity: ActivityEvent[], localeDate = new Date().toISOString().slice(0, 10)): InboxItem[] {
   if (work.member.workspaceRole === 'viewer') return [];
   const actorId = work.member.id;
   const result = new Map<string, InboxItem>();
   const add = (item: InboxItem) => result.set(item.id, item);
-  const taskItem = (task: TaskListItem, category: InboxCategory, detail: string, suffix: string, urgent = false, focusSection?: InboxItem['focusSection']) => add({
+  const taskItem = (task: Task, category: InboxCategory, detail: string, suffix: string, urgent = false, focusSection?: InboxItem['focusSection']) => add({
     id: category + ':' + task.id + ':' + suffix,
     category,
     title: task.key + ' · ' + task.title,

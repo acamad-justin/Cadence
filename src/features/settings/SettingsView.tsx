@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
 
 import {
   WORKSPACE_ROLE_LABELS,
@@ -13,6 +13,7 @@ import { allowedWorkspaceRoles, canManageWorkspaceRole } from '@/domain/permissi
 import { IntegrationControls } from '@/features/integrations/IntegrationControls';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { DemoDataSection } from '@/features/demo/DemoDataSection';
 
@@ -44,15 +45,13 @@ function applyTheme(next: 'light' | 'dark') {
 }
 
 export function SettingsView() {
-  const { session, dataVersion, notifyDataChanged } = useSession();
+  const { session, notifyDataChanged } = useSession();
   const isDemoAdminOrLead =
     session?.mode === 'demo' &&
     (session.actor?.workspaceRole === 'admin' || session.actor?.workspaceRole === 'lead');
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('access');
-  const [data, setData] = useState<SettingsPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { data, loading, error, load } = useWorkspaceResource<SettingsPayload>('/api/team?view=directory');
 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<WorkspaceRole>('member');
@@ -80,45 +79,7 @@ export function SettingsView() {
     });
   }, [isDemoAdminOrLead]);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const payload = await apiRequest<SettingsPayload>('/api/team');
-      setData({
-        invitations: payload.invitations,
-        canManageInvitations: payload.canManageInvitations,
-        integrations: payload.integrations,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load settings.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<SettingsPayload>('/api/team')
-      .then((payload) => {
-        if (!active) return;
-        setError(null);
-        setData({
-          invitations: payload.invitations,
-          canManageInvitations: payload.canManageInvitations,
-          integrations: payload.integrations,
-        });
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load settings.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataVersion]);
 
   const handleInvite = async (e: FormEvent) => {
     e.preventDefault();

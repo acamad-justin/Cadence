@@ -2,9 +2,20 @@ import { NextResponse } from 'next/server';
 import { ZodError } from 'zod';
 
 import { isAppError } from '@/db/errors';
+import { actorResourceScope } from '@/lib/api-client';
 
 export function ok<T>(data: T, status = 200) {
   return NextResponse.json({ data }, { status });
+}
+
+/** DevTools exposes these coarse stages without logging any workspace data. */
+export function timedOk<T>(data: T, startedAt: number, authenticatedAt: number, actor?: { workspaceId: string; id: string; workspaceRole: string }) {
+  const response = ok(data);
+  const end = performance.now();
+  response.headers.set('Server-Timing', `auth;dur=${(authenticatedAt - startedAt).toFixed(1)}, data;dur=${(end - authenticatedAt).toFixed(1)}, total;dur=${(end - startedAt).toFixed(1)}`);
+  response.headers.set('Cache-Control', 'private, no-store');
+  if (actor) response.headers.set('X-Cadence-Scope', actorResourceScope(actor)!);
+  return response;
 }
 
 export function created<T>(data: T) {

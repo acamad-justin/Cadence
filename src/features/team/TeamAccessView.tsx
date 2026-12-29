@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 
 import {
   AVAILABILITY_LABELS,
@@ -22,6 +22,7 @@ import { allowedWorkspaceRoles, canManageWorkspaceRole } from '@/domain/permissi
 import { NEAR_TERM_DAYS, QUEUE_ITEM_HOURS, READY_NEAR_TERM_FACTOR, SUPPORTING_IN_PROGRESS_FACTOR, WAITING_REVIEW_QA_RESERVE_FACTOR } from '@/domain/capacity';
 import { apiRequest } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { LoadBandBadge, StatusBadge } from '@/components/ui/Badges';
 import { PlusIcon } from '@/components/ui/Icons';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
@@ -50,10 +51,8 @@ function formatRoleNames(r: { role: ProjectRole; roleNames?: string[] }): string
 
 export function TeamAccessView() {
   const router = useRouter();
-  const { session, dataVersion, notifyDataChanged, refreshSession, openTask } = useSession();
-  const [data, setData] = useState<TeamPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { session, notifyDataChanged, refreshSession, openTask } = useSession();
+  const { data, loading, error, load } = useWorkspaceResource<TeamPayload>('/api/team');
 
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [assignProjectId, setAssignProjectId] = useState('');
@@ -89,37 +88,7 @@ export function TeamAccessView() {
     }
   }, []);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const payload = await apiRequest<TeamPayload>('/api/team');
-      setData(payload);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load team directory.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<TeamPayload>('/api/team')
-      .then((payload) => {
-        if (!active) return;
-        setError(null);
-        setData(payload);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load team directory.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataVersion]);
 
   const handleAddMember = async (e: FormEvent) => {
     e.preventDefault();

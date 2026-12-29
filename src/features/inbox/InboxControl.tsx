@@ -1,5 +1,6 @@
 'use client';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { useSession } from '@/components/shell/SessionProvider';
 import { ModalDialog } from '@/components/ui/ModalDialog';
 import type { InboxItem, InboxPayload } from '@/domain/inbox';
@@ -13,29 +14,22 @@ export function InboxControl() {
   return <ActorInbox key={actor.workspaceId + ':' + actor.id} storageKey={'cadence_inbox:' + actor.workspaceId + ':' + actor.id} />;
 }
 function ActorInbox({storageKey}:{storageKey:string}) {
-  const {dataVersion, openTask} = useSession();
+  const {openTask} = useSession();
   const [open,setOpen] = useState(false);
-  const [data,setData] = useState<InboxPayload|null>(null);
+  const {data: payload, error: resourceError, load: refreshInbox} = useWorkspaceResource<InboxPayload>('/api/inbox');
+  const [readOverrides, setReadOverrides] = useState<string[]>([]);
+  const data = useMemo(() => {
+    if (!payload) return null;
+    let saved: string[] = [];
+    if (payload.readState === 'browser') {
+      try { const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]'); if (Array.isArray(value)) saved = value.filter(x => typeof x === 'string'); } catch {}
+    }
+    return { ...payload, readIds: [...new Set([...payload.readIds, ...saved, ...readOverrides])] };
+  }, [payload, readOverrides, storageKey]);
   const [error,setError] = useState('');
   const [busy,setBusy] = useState(false);
   const [unreadOnly,setUnreadOnly] = useState(false);
-  useEffect(() => {
-    let live = true;
-    const load = async () => {
-      try {
-        const payload = await apiRequest<InboxPayload>('/api/inbox');
-        if (payload.readState === 'browser') {
-          try { const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]'); if(Array.isArray(saved)) payload.readIds = saved.filter(x=>typeof x==='string'); } catch { /* optional local storage */ }
-        }
-        if(live) {setData(payload); setError('');}
-      } catch(e) { if(live) setError(e instanceof Error ? e.message : 'Inbox unavailable.'); }
-    };
-    void load();
-    const timer = window.setInterval(()=>{if(document.visibilityState==='visible') void load();}, 60000);
-    const visible=()=>{if(document.visibilityState==='visible') void load();};
-    document.addEventListener('visibilitychange',visible);
-    return ()=>{live=false;window.clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
-  },[dataVersion,storageKey,open]);
+
   const markRead = useCallback(async (ids:string[]) => {
     if(!data || !ids.length) return;
     setBusy(true);
@@ -43,15 +37,16 @@ function ActorInbox({storageKey}:{storageKey:string}) {
       const next=[...new Set([...data.readIds,...ids])];
       if(data.readState==='server') {
         const result=await apiRequest<{readIds:string[]}>('/api/inbox',{method:'POST',body:JSON.stringify({ids})});
-        setData(current=>current ? {...current, readIds:[...new Set([...current.readIds,...result.readIds])]} : current);
+        setReadOverrides(current => [...new Set([...current, ...result.readIds])]);
+        void refreshInbox();
       } else {
         try {localStorage.setItem(storageKey,JSON.stringify(next.slice(-500)));} catch { /* current session still works */ }
-        setData(current=>current ? {...current,readIds:next} : current);
+        setReadOverrides(next);
       }
       setError('');
     } catch(e) {setError(e instanceof Error ? e.message : 'Unable to mark as read.');}
     finally {setBusy(false);}
-  },[data,storageKey]);
+  },[data,storageKey,refreshInbox]);
   const unread=(data?.items ?? []).filter(i=>!data?.readIds.includes(i.id));
   const items=unreadOnly ? unread : data?.items ?? [];
   return <>
@@ -65,8 +60,8 @@ function ActorInbox({storageKey}:{storageKey:string}) {
           <label className="text-xs flex gap-2 items-center"><input type="checkbox" checked={unreadOnly} onChange={e=>setUnreadOnly(e.target.checked)}/> Unread only</label>
           <button type="button" className="cadence-btn-secondary text-xs" disabled={busy || !unread.length} onClick={()=>void markRead(unread.map(i=>i.id))}>Mark all as read</button>
         </div>
-        {error?<p role="alert" className="text-xs p-3 rounded" style={{background:'var(--status-danger-bg)',color:'var(--status-danger-text)'}}>{error}</p>:null}
-        {!data && !error?<p role="status" className="text-sm">Loading inbox…</p>:null}
+        {error || resourceError?<p role="alert" className="text-xs p-3 rounded" style={{background:'var(--status-danger-bg)',color:'var(--status-danger-text)'}}>{error || resourceError}</p>:null}
+        {!data && !error && !resourceError?<p role="status" className="text-sm">Loading inbox…</p>:null}
         {data && !items.length?<p className="py-8 text-center text-sm" style={{color:'var(--ink-secondary)'}}>You are caught up.</p>:null}
         <ul className="divide-y divide-(--border-default)">
           {items.map(i=>{

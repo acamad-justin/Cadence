@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
 import { WORKSPACE_ROLE_LABELS } from '@/domain/types';
 import {
@@ -19,6 +19,7 @@ import {
   TeamIcon,
 } from '@/components/ui/Icons';
 import { DemoTag } from '@/components/ui/Badges';
+import { ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { InboxControl } from '@/features/inbox/InboxControl';
 import { CadenceWordmark } from '@/components/ui/CadenceMark';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
@@ -128,7 +129,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   }, [pathname]);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
-  const { session, loading, refreshSession, switchDemoActor, openCreateTask, openTaskId, closeTask, createTaskModalOpen, createTaskProjectId, createTaskPhaseId, closeCreateTask } =
+  const { session, loading, error: sessionError, resourceCache, resourceScope, prefetchNavigation, beginSessionChange, refreshSession, switchDemoActor, openCreateTask, openTaskId, closeTask, createTaskModalOpen, createTaskProjectId, createTaskPhaseId, closeCreateTask } =
     useSession();
   const [mobileNavPath, setMobileNavPath] = useState<string | null>(null);
   const mobileNavOpen = mobileNavPath === pathname;
@@ -166,6 +167,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const signOut = async () => {
     setSigningOut(true);
     setSignOutError(null);
+    beginSessionChange();
     try {
       const { error } = await createSupabaseBrowserClient().auth.signOut();
       if (error) throw error;
@@ -173,10 +175,29 @@ function ShellFrame({ children }: { children: ReactNode }) {
       router.replace('/login');
     } catch (err) {
       setSignOutError(err instanceof Error ? err.message : 'Unable to sign out.');
+      await refreshSession();
     } finally {
       setSigningOut(false);
     }
   };
+
+  const warmedScope = useRef<string | null>(null);
+  useEffect(() => {
+    if (!resourceScope) { warmedScope.current = null; return; }
+    if (warmedScope.current === resourceScope) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      // Warm likely destinations sequentially so they do not compete with the visible page.
+      const routes = homeHref === '/my-work' ? ['/api/projects', '/api/team', '/api/dashboard', '/api/team?view=directory'] : ['/api/projects', '/api/my-work', '/api/team', '/api/team?view=directory'];
+      for (const route of routes) {
+        if (cancelled || document.visibilityState !== 'visible') return;
+        if (isViewer && route === '/api/my-work') continue;
+        await resourceCache.load(resourceScope, route);
+      }
+      if (!cancelled) warmedScope.current = resourceScope;
+    }, 2200);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [resourceCache, resourceScope, homeHref, isViewer]);
 
   const isAuthPage = pathname === '/login';
   const setupEmail = session?.mode === 'supabase' && !actor ? session.authEmail : null;
@@ -233,6 +254,9 @@ function ShellFrame({ children }: { children: ReactNode }) {
             <Link
               key={href}
               href={href}
+              onMouseEnter={() => prefetchNavigation(href)}
+              onFocus={() => prefetchNavigation(href)}
+              onTouchStart={() => prefetchNavigation(href)}
               className="cadence-sidebar-link flex items-center gap-2.5 px-3 py-2 text-sm rounded transition-colors cadence-tap-target"
               style={{
                 backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
@@ -400,7 +424,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
 
         <main ref={contentScrollRef} className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden">
           <div className="cadence-main-content p-4 lg:p-6 max-w-360 w-full mx-auto min-w-0">
-          {session?.mode === 'unconfigured' ? (
+          {!session && loading ? <LoadingState label="Loading workspace..." /> : !session && sessionError ? <ErrorState message={sessionError} onRetry={() => void refreshSession()} /> : session?.mode === 'unconfigured' ? (
             <div
               className="cadence-surface p-6 max-w-2xl mx-auto mt-8"
               style={{ borderColor: 'var(--status-warn-border)', backgroundColor: 'var(--status-warn-bg)', color: 'var(--status-warn-text)' }}
@@ -424,7 +448,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
               </Link>
             </div>
           ) : (
-            children
+            <Fragment key={resourceScope ?? 'anonymous'}>{children}</Fragment>
           )}
           </div>
         </main>

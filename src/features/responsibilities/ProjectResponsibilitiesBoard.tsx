@@ -5,11 +5,14 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   WORKSPACE_ROLE_LABELS,
   type ProjectRoleSlot,
-  type WorkspaceMember,
+  type ProjectWorkspaceData,
 } from '@/domain/types';
 import { canAssignRoleSlotMember, isDeliveryRoleStaffed, isObserverRoleSlot } from '@/domain/role-staffing';
 import { formatApprovalCandidateLabel } from '@/domain/task-coverage';
 import { apiRequest } from '@/lib/api-client';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
+import { useSession } from '@/components/shell/SessionProvider';
+import { ErrorState } from '@/components/ui/StateViews';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
 import { CloseIcon, MoreDotsIcon, PlusIcon } from '@/components/ui/Icons';
 import { ModalDialog } from '@/components/ui/ModalDialog';
@@ -38,9 +41,11 @@ export function ProjectResponsibilitiesBoard({
   onOpenTask,
   onChange,
 }: ProjectResponsibilitiesBoardProps) {
-  const [slots, setSlots] = useState<ProjectRoleSlot[]>([]);
-  const [members, setMembers] = useState<WorkspaceMember[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { resourceCache, resourceScope } = useSession();
+  const url = `/api/projects/${projectId}`;
+  const { data, loading, error: resourceError, load: refresh } = useWorkspaceResource<ProjectWorkspaceData>(url);
+  const slots = data?.roleSlots ?? [];
+  const members = data?.allWorkspaceMembers ?? [];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -64,46 +69,10 @@ export function ProjectResponsibilitiesBoard({
   const [quickRoleIds, setQuickRoleIds] = useState<string[]>([]);
 
   const load = useCallback(async () => {
-    try {
-      const [slotList, team] = await Promise.all([
-        apiRequest<ProjectRoleSlot[]>(`/api/projects/${projectId}/roles`),
-        apiRequest<{ members: WorkspaceMember[] }>('/api/team'),
-      ]);
-      setSlots(slotList);
-      setMembers(team.members);
-      setError(null);
-      onChange?.(slotList);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load project responsibilities.');
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId, onChange]);
-
-  useEffect(() => {
-    let active = true;
-    Promise.all([
-      apiRequest<ProjectRoleSlot[]>(`/api/projects/${projectId}/roles`),
-      apiRequest<{ members: WorkspaceMember[] }>('/api/team'),
-    ])
-      .then(([slotList, team]) => {
-        if (!active) return;
-        setSlots(slotList);
-        setMembers(team.members);
-        setError(null);
-        onChange?.(slotList);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load project responsibilities.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [projectId, onChange]);
+    await refresh();
+    const updated = resourceCache.snapshot<ProjectWorkspaceData>(resourceScope, url);
+    if (updated.data && !updated.error) onChange?.(updated.data.roleSlots);
+  }, [refresh, resourceCache, resourceScope, url, onChange]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -310,6 +279,7 @@ export function ProjectResponsibilitiesBoard({
     }
   };
 
+  if (resourceError && !data) return <ErrorState message={resourceError} onRetry={() => void refresh()} />;
   if (loading) {
     return (
       <p className="text-sm py-4" style={{ color: 'var(--ink-secondary)' }} role="status">
@@ -608,9 +578,9 @@ export function ProjectResponsibilitiesBoard({
         ) : null}
       </div>
 
-      {error ? (
+      {error || resourceError ? (
         <p className="p-3 rounded text-xs" role="alert" style={{ backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)', border: '1px solid var(--status-danger-border)' }}>
-          {error}
+          {error || resourceError}
         </p>
       ) : null}
       {notice ? (

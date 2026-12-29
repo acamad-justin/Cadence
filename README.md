@@ -88,3 +88,13 @@ Optional integrations are disabled until configured for a specific Supabase work
 - CADENCE_DIGEST_WEBHOOK_URL: optional Slack incoming webhook or Discord webhook URL. Only an Admin can preview and explicitly send aggregate delivery counts; no task titles or member names are included and no scheduled posts are enabled.
 
 GitHub access: https://docs.github.com/en/rest/pulls/pulls and https://docs.github.com/en/rest/checks/runs. Discord webhook: https://docs.discord.com/developers/resources/webhook.
+
+### Responsive navigation and realtime refresh
+
+Cadence keeps the latest successful page response in a bounded, in-memory cache tied to the signed-in workspace, member, and workspace role. Cached navigation renders immediately while data older than 15 seconds can be refreshed. The current page and inbox revalidate on focus and every 30 seconds while visible. Changes invalidate affected read models; security and writes remain server-confirmed. No private page data is persisted in browser storage or shared across accounts.
+
+Sidebar and project links prefetch their data on hover, focus, or touch. Common pages warm sequentially once per session. The server returns an authenticated scope header; a mismatched response is discarded, and account/session changes purge the cache.
+
+Migration 019 (`202612290019_realtime_workspace_refresh.sql`) is optional for the latency improvements, but enables workspace-filtered Supabase realtime refresh for projects, tasks, activity, and member changes. It adds only RLS-enabled tables to the existing realtime publication, without changing grants or policies. Apply after 001–018 if real-time events are wanted. The client continues working with periodic refresh when realtime is unavailable.
+
+To diagnose uncached loads on Vercel, inspect the `Server-Timing` header for authentication and data duration. Keep Vercel's function region close to the actual Supabase database region; do not assume the user's geographic location determines the database region. Browser cache timings do not establish production API latency.

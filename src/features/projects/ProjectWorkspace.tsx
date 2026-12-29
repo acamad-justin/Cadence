@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 
 import {
   PROJECT_LIFECYCLE_LABELS,
@@ -17,6 +17,7 @@ import {
 import { formatApprovalCandidateLabel } from '@/domain/task-coverage';
 import { apiRequest, formatRelativeTime, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { DemoTag, HealthBadge } from '@/components/ui/Badges';
 import { CadenceProgressRail } from '@/components/ui/CadenceMark';
 import { CheckIcon, FilterIcon, PlusIcon } from '@/components/ui/Icons';
@@ -41,10 +42,8 @@ import { TaskListTable } from './TaskListTable';
 type ProjectTab = 'roadmap' | 'tasks' | 'responsibilities' | 'overview';
 
 export function ProjectWorkspace({ projectId }: { projectId: string }) {
-  const { dataVersion, notifyDataChanged, openTask, openCreateTask } = useSession();
-  const [data, setData] = useState<ProjectWorkspaceData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { notifyDataChanged, openTask, openCreateTask } = useSession();
+  const { data, loading, error, load } = useWorkspaceResource<ProjectWorkspaceData>(`/api/projects/${projectId}`);
 
   const [activeTab, setActiveTab] = useState<ProjectTab>('roadmap');
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
@@ -126,37 +125,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
     });
   }, [openTask]);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const ws = await apiRequest<ProjectWorkspaceData>(`/api/projects/${projectId}`);
-      setData(ws);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load project workspace.');
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId]);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<ProjectWorkspaceData>(`/api/projects/${projectId}`)
-      .then((ws) => {
-        if (!active) return;
-        setError(null);
-        setData(ws);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load project workspace.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [projectId, dataVersion]);
 
   const filteredTasks = useMemo(() => {
     if (!data) return [];

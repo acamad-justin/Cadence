@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import {
   AVAILABILITY_LABELS,
@@ -10,9 +10,10 @@ import {
   type DashboardSignal,
   type ExecutiveDashboardData,
 } from '@/domain/types';
-import { apiRequest, formatRelativeTime, formatShortDate } from '@/lib/api-client';
+import { formatRelativeTime, formatShortDate } from '@/lib/api-client';
 import { canActOnApproval, dashboardSignalDestination, isOverdueDate, leadDecisionQueue, sortDashboardSignals } from '@/domain/work-priority';
 import { useSession } from '@/components/shell/SessionProvider';
+import { useWorkspaceResource } from '@/lib/use-workspace-resource';
 import { DemoTag, HealthBadge, LoadBandBadge } from '@/components/ui/Badges';
 import { CadenceProgressRail } from '@/components/ui/CadenceMark';
 import { ChevronDownIcon, PlusIcon } from '@/components/ui/Icons';
@@ -69,10 +70,8 @@ function categoryLabel(category: DashboardSignal['category']): string {
 }
 
 export function ExecutiveDashboard() {
-  const { session, dataVersion, openTask } = useSession();
-  const [data, setData] = useState<ExecutiveDashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { session, openTask } = useSession();
+  const { data, loading, error, load } = useWorkspaceResource<ExecutiveDashboardData>('/api/dashboard');
 
   const [signalFilter, setSignalFilter] = useState<SignalFilter>('all');
   const [showAllSignals, setShowAllSignals] = useState(false);
@@ -80,37 +79,7 @@ export function ExecutiveDashboard() {
   const [capacityExpanded, setCapacityExpanded] = useState(false);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      const payload = await apiRequest<ExecutiveDashboardData>('/api/dashboard');
-      setData(payload);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load overview.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    let active = true;
-    apiRequest<ExecutiveDashboardData>('/api/dashboard')
-      .then((payload) => {
-        if (!active) return;
-        setError(null);
-        setData(payload);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load overview.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [dataVersion]);
 
   const actorRole = session?.actor?.workspaceRole ?? 'viewer';
   const signals = useMemo(() => sortDashboardSignals(data?.signals ?? [], actorRole), [data, actorRole]);

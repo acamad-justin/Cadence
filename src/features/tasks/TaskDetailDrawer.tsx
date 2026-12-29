@@ -185,7 +185,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     try {
       const [detail, team, tasksList] = await Promise.all([
         apiRequest<TaskDetail>(`/api/tasks/${taskId}`),
-        apiRequest<{ members: WorkspaceMember[] }>('/api/team'),
+        apiRequest<{ members: WorkspaceMember[] }>('/api/team?view=members'),
         apiRequest<TaskListItem[]>('/api/tasks'),
       ]);
       const [phasesList, slotsList] = await Promise.all([
@@ -211,7 +211,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     let active = true;
     Promise.all([
       apiRequest<TaskDetail>(`/api/tasks/${taskId}`),
-      apiRequest<{ members: WorkspaceMember[] }>('/api/team'),
+      apiRequest<{ members: WorkspaceMember[] }>('/api/team?view=members'),
       apiRequest<TaskListItem[]>('/api/tasks'),
     ])
       .then(async ([detail, team, tasksList]) => {
@@ -323,8 +323,14 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     setActionError(null);
     setActionSuccess(null);
     try {
-      await fn();
-      await load();
+      const result = await fn();
+      if (result && typeof result === 'object' && 'allowedTransitions' in result && 'permissions' in result) {
+        const detail = result as TaskDetail;
+        setTask(detail);
+        hydrateFromDetail(detail, members);
+      } else {
+        await load();
+      }
       notifyDataChanged();
       setActionSuccess(successMessage);
       setHandoffComplete(handoff);
@@ -390,7 +396,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     }
     if (!task) return;
     void runAction(async () => {
-      await apiRequest(`/api/tasks/${task.id}/transition`, {
+      return apiRequest<TaskDetail>(`/api/tasks/${task.id}/transition`, {
         method: 'POST',
         body: JSON.stringify({ targetStatus: opt.targetStatus, note: verificationDecision ? 'Verification: ' + verification.note.trim() : '' }),
       });
@@ -413,7 +419,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
           payload.evidenceLink = { label: submitLinkLabel.trim(), url: submitLinkUrl.trim() };
         }
       }
-      await apiRequest(`/api/tasks/${task.id}/transition`, {
+      const updated = await apiRequest<TaskDetail>(`/api/tasks/${task.id}/transition`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -423,6 +429,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
       setSubmitLinkLabel('');
       setSubmitLinkUrl('');
       setOverrideConfirmed(false);
+      return updated;
     }, `Moved task to ${TASK_STATUS_LABELS[targetStatus]}.`, targetStatus === 'review' && Boolean(requiresSubmissionSummary));
   };
 

@@ -3,27 +3,47 @@ import { suggestNextAssignments } from '@/domain/team-suggestions';
 import type { MemberCapacitySummary, TaskListItem } from '@/domain/types';
 import { PLANNED_INTEGRATION_ADAPTERS } from '@/integrations/registry';
 import { requireAuthenticatedContext } from '@/lib/auth';
-import { handleApiError, ok } from '@/lib/http';
+import { handleApiError, timedOk } from '@/lib/http';
 
-export async function GET() {
+export async function GET(request?: Request) {
+  const startedAt = performance.now();
   try {
     const { repo, actor } = await requireAuthenticatedContext();
-    const [workspace, members, projects, invitations, dashboard, allTasks, slotAssignmentsByMember] = await Promise.all([
-      repo.getWorkspace(),
-      repo.listMembers(),
-      repo.listProjects(actor),
-      canManageInvitations(actor) ? repo.listInvitations() : Promise.resolve([]),
-      repo.getExecutiveDashboard(actor),
-      repo.listTasks(),
-      repo.listRoleSlotAssignmentsByMember(),
-    ]);
+    const authenticatedAt = performance.now();
+    const response = <T,>(data: T) => timedOk(data, startedAt, authenticatedAt, actor);
+    const view = request ? new URL(request.url).searchParams.get('view') : null;
+    if (view === 'members') return response({ members: await repo.listMembers() });
+    const invitationsPromise = canManageInvitations(actor) ? repo.listInvitations() : Promise.resolve([]);
+    if (view === 'directory') {
+      const [workspace, members, invitations] = await Promise.all([repo.getWorkspace(), repo.listMembers(), invitationsPromise]);
+      return response({ workspace, members, invitations, canManageInvitations: canManageInvitations(actor), integrations: PLANNED_INTEGRATION_ADAPTERS });
+    }
+    const [dashboard, invitations] = await Promise.all([repo.getExecutiveDashboard(actor, true), invitationsPromise]);
+    const { workspace, projects } = dashboard;
+    const context = dashboard.teamContext;
+    const [members, allTasks, fallbackSlots] = context
+      ? [context.members, context.tasks, {} as Awaited<ReturnType<typeof repo.listRoleSlotAssignmentsByMember>>]
+      : await Promise.all([repo.listMembers(), repo.listTasks(), repo.listRoleSlotAssignmentsByMember()]);
+    const slotAssignmentsByMember = fallbackSlots;
+    if (context) for (const { memberId, ...slot } of context.roleAssignments) {
+      (slotAssignmentsByMember[memberId] ??= []).push(slot);
+    }
+    const membershipRoles = new Map<string, Record<string, string>>();
+    if (context) for (const row of context.membershipRoles) {
+      const roles = membershipRoles.get(row.memberId) ?? {};
+      roles[row.projectId] = row.role;
+      membershipRoles.set(row.memberId, roles);
+    }
+    if (!context) await Promise.all(members.map(async m => {
+      membershipRoles.set(m.id, await repo.getProjectRolesForMember(m.id));
+    }));
 
     const rolesByMember: Record<
       string,
       Array<{ projectId: string; projectKey: string; projectName: string; role: string; roleNames: string[] }>
     > = {};
     for (const m of members) {
-      const roleMap = await repo.getProjectRolesForMember(m.id);
+      const roleMap = membershipRoles.get(m.id) ?? {};
       const assignedSlots = slotAssignmentsByMember[m.id] ?? [];
       rolesByMember[m.id] = projects
         .filter((p) => roleMap[p.id])
@@ -61,7 +81,7 @@ export async function GET() {
     const manageableProjects = new Set(projects.filter(p => canManageProject(actor,p.actorProjectRole)).map(p=>p.id));
     const nextAssignmentsByMember: Record<string, TaskListItem[]> = {};
     for(const m of members) nextAssignmentsByMember[m.id] = suggestNextAssignments(m,capacityByMember[m.id],allTasks,slotAssignmentsByMember[m.id] ?? [],manageableProjects);
-    return ok({
+    return response({
       workspace,
       nextAssignmentsByMember,
       members,
