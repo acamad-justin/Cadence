@@ -11,6 +11,7 @@ import {
   type ExecutiveDashboardData,
 } from '@/domain/types';
 import { apiRequest, formatRelativeTime, formatShortDate } from '@/lib/api-client';
+import { canActOnApproval, dashboardSignalDestination, isOverdueDate, leadDecisionQueue, sortDashboardSignals } from '@/domain/work-priority';
 import { useSession } from '@/components/shell/SessionProvider';
 import { DemoTag, HealthBadge, LoadBandBadge } from '@/components/ui/Badges';
 import { CadenceProgressRail } from '@/components/ui/CadenceMark';
@@ -19,7 +20,7 @@ import { MemberAvatar } from '@/components/ui/MemberAvatar';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { SetupWizard } from '@/features/onboarding/SetupWizard';
 
-type SignalFilter = 'all' | 'blocker' | 'ownership' | 'approval' | 'overdue';
+type SignalFilter = 'all' | 'blocker' | 'ownership' | 'approval' | 'overdue' | 'readiness';
 
 function categoryMatches(category: DashboardSignal['category'], filter: SignalFilter): boolean {
   if (filter === 'all') return true;
@@ -27,6 +28,7 @@ function categoryMatches(category: DashboardSignal['category'], filter: SignalFi
   if (filter === 'ownership') return category === 'vacant_role' || category === 'unowned' || category === 'coverage_request';
   if (filter === 'approval') return category === 'approval' || category === 'extension';
   if (filter === 'overdue') return category === 'overdue';
+  if (filter === 'readiness') return category === 'readiness';
   return true;
 }
 
@@ -74,6 +76,7 @@ export function ExecutiveDashboard() {
 
   const [signalFilter, setSignalFilter] = useState<SignalFilter>('all');
   const [showAllSignals, setShowAllSignals] = useState(false);
+  const [showAllDecisions, setShowAllDecisions] = useState(false);
   const [capacityExpanded, setCapacityExpanded] = useState(false);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
@@ -109,20 +112,47 @@ export function ExecutiveDashboard() {
     };
   }, [dataVersion]);
 
-  const signals = useMemo(() => data?.signals ?? [], [data]);
+  const actorRole = session?.actor?.workspaceRole ?? 'viewer';
+  const signals = useMemo(() => sortDashboardSignals(data?.signals ?? [], actorRole), [data, actorRole]);
+  const isAdminOrLead = actorRole === 'admin' || actorRole === 'lead';
+  const decisions = useMemo(() => {
+    if (!isAdminOrLead || !data) return [];
+    // Lead queue uses one actionable row per review/QA task instead of project-level aggregate counts.
+    const approvals: DashboardSignal[] = [...data.reviewQueue, ...data.qaQueue].map((task) => {
+      const isQa = task.status === 'qa';
+      const approver = isQa ? task.qaOwner : task.reviewer;
+      const canAct = Boolean(session?.actor && canActOnApproval(session.actor, task, session.projectRoles[task.projectId] ?? null));
+      return {
+        id: `decision-approval-${task.id}`, category: 'approval',
+        severity: isOverdueDate(task.dueDate) ? 'high' : 'medium',
+        projectId: task.projectId, projectKey: task.projectKey, projectName: task.projectName,
+        taskId: task.id, phaseId: task.phaseId, roleSlotId: null, count: 1,
+        message: `${task.key}: ${task.title} · ${isQa ? 'QA' : 'Review'} · ${approver?.displayName ?? 'Unassigned'}`,
+        actionLabel: isQa ? 'Verify QA' : 'Open review',
+        focusSection: 'review', href: null,
+        actionableForActor: canAct,
+      };
+    });
+    return leadDecisionQueue([...signals.filter((s) => s.category !== 'approval'), ...approvals]);
+  }, [data, isAdminOrLead, signals, session]);
+  const attentionSignals = useMemo(() => {
+    if (!isAdminOrLead) return signals;
+    const decisionCategories = new Set(decisions.map((s) => s.category));
+    return signals.filter((s) => !decisionCategories.has(s.category));
+  }, [signals, isAdminOrLead, decisions]);
   const filteredSignals = useMemo(
-    () => signals.filter((s) => categoryMatches(s.category, signalFilter)),
-    [signals, signalFilter]
+    () => attentionSignals.filter((s) => categoryMatches(s.category, signalFilter)),
+    [attentionSignals, signalFilter]
   );
-  const visibleSignals = showAllSignals ? filteredSignals : filteredSignals.slice(0, 12);
+  const visibleSignals = showAllSignals ? filteredSignals : filteredSignals.slice(0, 3);
 
   const actionableSignals = useMemo(
-    () => visibleSignals.filter((s) => s.actionableForActor),
-    [visibleSignals]
+    () => visibleSignals.filter((s) => actorRole !== 'viewer' && s.actionableForActor),
+    [visibleSignals, actorRole]
   );
   const riskSignals = useMemo(
-    () => visibleSignals.filter((s) => !s.actionableForActor),
-    [visibleSignals]
+    () => visibleSignals.filter((s) => actorRole === 'viewer' || !s.actionableForActor),
+    [visibleSignals, actorRole]
   );
 
   const groupSignals = (list: DashboardSignal[]) => {
@@ -150,9 +180,6 @@ export function ExecutiveDashboard() {
   if (loading) return <LoadingState label="Loading project overview..." />;
   if (error) return <ErrorState message={error} onRetry={() => void load()} />;
   if (!data) return <EmptyState title="No workspace data" description="Create a project to begin tracking work." />;
-
-  const actorRole = session?.actor?.workspaceRole ?? 'viewer';
-  const isAdminOrLead = actorRole === 'admin' || actorRole === 'lead';
 
   if (!data.workspace.onboardingCompletedAt && isAdminOrLead) {
     return <SetupWizard onFinished={() => void load()} />;
@@ -182,7 +209,7 @@ export function ExecutiveDashboard() {
   }
 
   const availableMembers = data.capacity.filter(
-    (c) => c.loadBand === 'has_bandwidth' || c.loadBand === 'balanced'
+    (c) => (c.loadBand === 'has_bandwidth' || c.loadBand === 'balanced') && c.unestimatedActiveCount === 0
   );
   const bandCounts = {
     overloaded: data.capacity.filter((c) => c.loadBand === 'overloaded').length,
@@ -193,14 +220,15 @@ export function ExecutiveDashboard() {
   };
 
   const tabCounts: Record<SignalFilter, number> = {
-    all: signals.length,
-    blocker: signals.filter((s) => categoryMatches(s.category, 'blocker')).length,
-    ownership: signals.filter((s) => categoryMatches(s.category, 'ownership')).length,
-    approval: signals.filter((s) => categoryMatches(s.category, 'approval')).length,
-    overdue: signals.filter((s) => categoryMatches(s.category, 'overdue')).length,
+    all: attentionSignals.length,
+    blocker: attentionSignals.filter((s) => categoryMatches(s.category, 'blocker')).length,
+    ownership: attentionSignals.filter((s) => categoryMatches(s.category, 'ownership')).length,
+    approval: attentionSignals.filter((s) => categoryMatches(s.category, 'approval')).length,
+    overdue: attentionSignals.filter((s) => categoryMatches(s.category, 'overdue')).length,
+    readiness: attentionSignals.filter((s) => categoryMatches(s.category, 'readiness')).length,
   };
-  const nonEmptyCategoryTabs = (['blocker', 'ownership', 'approval', 'overdue'] as const).filter(
-    (k) => tabCounts[k] > 0
+  const nonEmptyCategoryTabs = (['blocker', 'ownership', 'approval', 'overdue', 'readiness'] as const).filter(
+    (k) => tabCounts[k] > 0 || signalFilter === k
   );
 
   const primaryAction =
@@ -219,13 +247,49 @@ export function ExecutiveDashboard() {
       </Link>
     );
 
+  const renderSignal = (sig: DashboardSignal, showProject = false) => {
+    const tone = categoryTone(sig.category);
+    const destination = dashboardSignalDestination(sig, actorRole);
+    const blocker = sig.category === 'blocker' && sig.taskId ? data.blockers.find((task) => task.id === sig.taskId) : undefined;
+    return (
+      <li key={sig.id} className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pl-3.5" style={{ borderLeft: `2px solid var(--status-${tone}-border)` }}>
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap gap-x-2 gap-y-1 items-baseline">
+            <span className="text-xs font-medium" style={{ color: `var(--status-${tone}-text)` }}>{categoryLabel(sig.category)}</span>
+            {showProject && sig.projectKey ? <span className="text-xs tabular-nums" style={{ color: 'var(--ink-muted)' }}>{sig.projectKey}</span> : null}
+            {sig.actionableForActor && actorRole !== 'viewer' ? <span className="text-xs font-medium" style={{ color: 'var(--accent-text)' }}>Your action</span> : null}
+            <span className="text-sm wrap-break-word" style={{ color: 'var(--ink-primary)' }}>
+              {blocker ? `${blocker.key}: ${blocker.title}` : sig.message}
+            </span>
+          </div>
+          {blocker ? (
+            <div className="space-y-1 text-xs" style={{ color: 'var(--ink-secondary)' }}>
+              <p className="line-clamp-2 wrap-break-word">{blocker.blockerReason ?? 'Blocked'}</p>
+              <p className="line-clamp-2 wrap-break-word"><span className="font-medium">Next action:</span> {blocker.blockerNextAction ?? 'Review blocker details'}{blocker.blockerOwner ? ` · ${blocker.blockerOwner.displayName}` : ''}</p>
+            </div>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {sig.secondaryActions?.map((sa) => (
+            <Link key={sa.href} href={sa.href} className="text-xs underline px-1.5 cadence-tap-target inline-flex items-center" style={{ color: 'var(--ink-secondary)' }}>{sa.label}</Link>
+          ))}
+          {sig.taskId ? (
+            <button type="button" onClick={() => openTask(sig.taskId!, { focusSection: blocker?.unresolvedDependencyCount ? 'dependencies' : destination.focusSection })} className="cadence-btn-secondary text-xs py-1 min-h-8.5">{blocker?.unresolvedDependencyCount ? 'View prerequisites' : destination.label}</button>
+          ) : destination.href ? (
+            <Link href={destination.href} className="cadence-btn-secondary text-xs py-1 min-h-8.5">{destination.label}</Link>
+          ) : null}
+        </div>
+      </li>
+    );
+  };
+
   return (
     <div className="space-y-8">
       {/* Editorial Top Header */}
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
-            <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+            <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
               Overview
             </h1>
             {data.workspace.isDemo ? <DemoTag /> : null}
@@ -235,25 +299,69 @@ export function ExecutiveDashboard() {
             {' · '}
             {data.totals.openTaskCount} open task{data.totals.openTaskCount === 1 ? '' : 's'}
             {' · '}
-            {availableMembers.length} of {data.capacity.length} teammates with open capacity
+            {data.totals.doneTaskCount} completed
           </p>
         </div>
         {primaryAction}
       </header>
 
-      {/* Main Focal Area: Unified, Deduplicated Needs Attention */}
+      <section aria-label="Workspace delivery snapshot" className="grid grid-cols-2 lg:grid-cols-4 gap-4 py-4" style={{ borderTop: '1px solid var(--border-default)', borderBottom: '1px solid var(--border-default)' }}>
+        <div className="space-y-1">
+          <p className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>Project health</p>
+          <p className="text-2xl font-semibold tabular-nums">{data.projects.filter((p) => p.healthSummary.health === 'on_track').length}/{data.projects.length}</p>
+          <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>On track · {data.projects.filter((p) => ['at_risk', 'blocked'].includes(p.healthSummary.health)).length} at risk or blocked</p>
+        </div>
+        <div className="space-y-1">
+          <p className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>Delivery risks</p>
+          <p className="text-2xl font-semibold tabular-nums">{data.totals.blockedTaskCount}</p>
+          <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>Blocked tasks · {data.totals.overdueTaskCount} overdue</p>
+        </div>
+        <div className="space-y-1">
+          <p className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>{actorRole === 'viewer' ? 'Team & project risks' : 'Needs your decision'}</p>
+          <p className="text-2xl font-semibold tabular-nums">{actorRole === 'viewer' ? signals.length : signals.filter((s) => s.actionableForActor).length}</p>
+          <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>{data.totals.reviewQueueCount} in review · {data.totals.qaQueueCount} in QA</p>
+        </div>
+        <div className="space-y-1">
+          <p className="text-xs font-medium" style={{ color: 'var(--ink-muted)' }}>Estimated availability</p>
+          <p className="text-2xl font-semibold tabular-nums">{availableMembers.length}/{data.capacity.length}</p>
+          <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>With bandwidth · {data.capacity.filter((c) => c.unestimatedActiveCount > 0).length} uncertain estimates</p>
+        </div>
+      </section>
+
+      {isAdminOrLead ? (
+        <section className="space-y-2" aria-labelledby="decision-queue-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2" style={{ borderBottom: '1px solid var(--border-strong)' }}>
+            <div>
+              <h2 id="decision-queue-heading" className="text-xl font-semibold tracking-tight">Lead Decision Queue <span className="text-sm font-normal tabular-nums" style={{ color: 'var(--ink-muted)' }}>{decisions.length}</span></h2>
+              <p className="text-xs mt-1" style={{ color: 'var(--ink-secondary)' }}>Your actionable decisions first, then team handoffs requiring coordination.</p>
+            </div>
+            {decisions.length > 3 ? (
+              <button type="button" onClick={() => setShowAllDecisions((v) => !v)} className="cadence-btn-secondary text-xs shrink-0" aria-expanded={showAllDecisions}>
+                {showAllDecisions ? 'Show top 3' : `View all ${decisions.length}`}
+              </button>
+            ) : null}
+          </div>
+          {decisions.length ? (
+            <ul className="divide-y divide-(--border-default)">
+              {(showAllDecisions ? decisions : decisions.slice(0, 3)).map((sig) => renderSignal(sig, true))}
+            </ul>
+          ) : <p className="text-sm py-2" style={{ color: 'var(--ink-secondary)' }}>No blockers, approvals, extension requests or staffing decisions pending.</p>}
+        </section>
+      ) : null}
+
+      {/* Remaining Attention */}
       <section className="space-y-3" aria-labelledby="attention-heading">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-2" style={{ borderBottom: '1px solid var(--border-strong)' }}>
-          <h2 id="attention-heading" className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
-            Needs Attention
-            {signals.length > 0 ? (
-              <span className="font-mono-tabular text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
-                {signals.length}
+          <h2 id="attention-heading" className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
+            {isAdminOrLead ? 'Other Delivery Risks' : 'Needs Attention'}
+            {attentionSignals.length > 0 ? (
+              <span className="tabular-nums text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+                {attentionSignals.length}
               </span>
             ) : null}
           </h2>
 
-          {nonEmptyCategoryTabs.length > 1 ? (
+          {nonEmptyCategoryTabs.length > 0 ? (
             <div className="flex flex-wrap items-center gap-4 text-xs" role="tablist" aria-label="Filter items needing attention">
               {(['all', ...nonEmptyCategoryTabs] as const).map((key) => {
                 const label =
@@ -265,7 +373,7 @@ export function ExecutiveDashboard() {
                         ? 'Ownership'
                         : key === 'approval'
                           ? 'Approvals'
-                          : 'Overdue';
+                          : key === 'readiness' ? 'Setup' : 'Overdue';
                 const active = signalFilter === key;
                 return (
                   <button
@@ -294,7 +402,7 @@ export function ExecutiveDashboard() {
 
         {visibleSignals.length === 0 ? (
           <p className="text-sm py-3" style={{ color: 'var(--ink-secondary)' }}>
-            No blockers, vacant role bottlenecks, pending approvals, or overdue tasks require attention right now.
+            {isAdminOrLead ? 'No additional delivery risks or setup gaps require attention.' : 'No blockers, vacant role bottlenecks, pending approvals, or overdue tasks require attention right now.'}
           </p>
         ) : (
           <div className="space-y-6">
@@ -320,7 +428,7 @@ export function ExecutiveDashboard() {
                   <div key={`${bucket.heading ?? 'all'}-${group.projectId}`} className="space-y-1">
                     {data.projects.length > 1 ? (
                       <div className="flex items-center gap-2 text-xs pb-1">
-                        <span className="font-mono-tabular font-medium" style={{ color: 'var(--accent-text)' }}>
+                        <span className="tabular-nums font-medium" style={{ color: 'var(--accent-text)' }}>
                           {group.projectKey}
                         </span>
                         <span className="font-medium" style={{ color: 'var(--ink-secondary)' }}>
@@ -330,66 +438,14 @@ export function ExecutiveDashboard() {
                     ) : null}
 
                     <ul className="divide-y divide-(--border-default)" style={{ borderBottom: '1px solid var(--border-default)' }}>
-                      {group.items.map((sig) => {
-                        const tone = categoryTone(sig.category);
-                        return (
-                          <li
-                            key={sig.id}
-                            className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pl-3.5"
-                            style={{ borderLeft: `2px solid var(--status-${tone}-border)` }}
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className="text-xs font-medium"
-                                  style={{ color: `var(--status-${tone}-text)` }}
-                                >
-                                  {categoryLabel(sig.category)}
-                                </span>
-                                <span className="text-sm wrap-break-word" style={{ color: 'var(--ink-primary)' }}>
-                                  {sig.message}
-                                </span>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              {sig.secondaryActions?.map((sa) => (
-                                <Link
-                                  key={sa.href}
-                                  href={sa.href}
-                                  className="text-xs underline px-1.5 cadence-tap-target inline-flex items-center"
-                                  style={{ color: 'var(--ink-secondary)' }}
-                                >
-                                  {sa.label}
-                                </Link>
-                              ))}
-                              {sig.taskId ? (
-                                <button
-                                  type="button"
-                                  onClick={() => openTask(sig.taskId!, { focusSection: sig.focusSection ?? null })}
-                                  className="cadence-btn-secondary text-xs py-1 min-h-8.5"
-                                >
-                                  {sig.actionLabel}
-                                </button>
-                              ) : sig.href ? (
-                                <Link
-                                  href={sig.href}
-                                  className="cadence-btn-secondary text-xs py-1 min-h-8.5"
-                                >
-                                  {sig.actionLabel}
-                                </Link>
-                              ) : null}
-                            </div>
-                          </li>
-                        );
-                      })}
+                      {group.items.map((sig) => renderSignal(sig))}
                     </ul>
                   </div>
                 ))}
               </div>
             ))}
 
-            {filteredSignals.length > 12 ? (
+            {filteredSignals.length > 3 ? (
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -408,7 +464,7 @@ export function ExecutiveDashboard() {
       {/* Project Portfolio */}
       <section className="space-y-3" aria-labelledby="portfolio-heading">
         <div className="flex items-center justify-between gap-2 pb-2" style={{ borderBottom: '1px solid var(--border-strong)' }}>
-          <h2 id="portfolio-heading" className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
+          <h2 id="portfolio-heading" className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
             Projects
           </h2>
           <Link href="/projects" className="text-xs underline" style={{ color: 'var(--accent-text)' }}>
@@ -435,7 +491,7 @@ export function ExecutiveDashboard() {
                   <tr key={p.id}>
                     <td>
                       <Link href={`/projects/${p.id}`} className="font-medium hover:underline" style={{ color: 'var(--ink-primary)' }}>
-                        <span className="font-mono-tabular text-xs mr-2" style={{ color: 'var(--accent-text)' }}>
+                        <span className="tabular-nums text-xs mr-2" style={{ color: 'var(--accent-text)' }}>
                           {p.key}
                         </span>
                         {p.name}
@@ -454,7 +510,7 @@ export function ExecutiveDashboard() {
                         </Link>
                       ) : (
                         <Link href={`/projects/${p.id}?tab=roadmap`} className="underline text-xs" style={{ color: 'var(--ink-muted)' }}>
-                          Plan phases
+                          {actorRole === 'viewer' ? 'View roadmap' : 'Plan phases'}
                         </Link>
                       )}
                     </td>
@@ -469,7 +525,7 @@ export function ExecutiveDashboard() {
                       {p.nextMilestone ? (
                         <span>
                           {p.nextMilestone.title}{' '}
-                          <span className="font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                          <span className="tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                             ({formatShortDate(p.nextMilestone.targetDate)})
                           </span>
                         </span>
@@ -499,7 +555,7 @@ export function ExecutiveDashboard() {
               <li key={p.id} className="py-3.5 space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <Link href={`/projects/${p.id}`} className="text-sm font-medium hover:underline" style={{ color: 'var(--ink-primary)' }}>
-                    <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                    <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
                       {p.key}
                     </span>
                     {p.name}
@@ -589,10 +645,10 @@ export function ExecutiveDashboard() {
                           </div>
                         </td>
                         <td className="text-xs whitespace-nowrap">{AVAILABILITY_LABELS[c.member.availabilityStatus]}</td>
-                        <td className="text-right font-mono-tabular text-xs">{c.activeInProgressHours}h</td>
-                        <td className="text-right font-mono-tabular text-xs">{c.waitingReviewQaReserveHours}h</td>
-                        <td className="text-right font-mono-tabular text-xs">{c.reviewQueueCount + c.qaQueueCount}</td>
-                        <td className="text-right font-mono-tabular text-xs font-medium">
+                        <td className="text-right tabular-nums text-xs">{c.activeInProgressHours}h</td>
+                        <td className="text-right tabular-nums text-xs">{c.waitingReviewQaReserveHours}h</td>
+                        <td className="text-right tabular-nums text-xs">{c.reviewQueueCount + c.qaQueueCount}</td>
+                        <td className="text-right tabular-nums text-xs font-medium">
                           {c.committedHours}h / {c.effectiveCapacityHours}h
                           {c.unestimatedActiveCount > 0 ? (
                             <span className="block text-[11px] font-normal" style={{ color: 'var(--ink-muted)' }}>
@@ -601,7 +657,7 @@ export function ExecutiveDashboard() {
                           ) : null}
                         </td>
                         <td
-                          className="text-right font-mono-tabular text-xs whitespace-nowrap"
+                          className="text-right tabular-nums text-xs whitespace-nowrap"
                           style={{ color: c.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}
                         >
                           {c.remainingCapacityHours >= 0
@@ -628,7 +684,7 @@ export function ExecutiveDashboard() {
             >
               <span className="font-medium" style={{ color: 'var(--ink-primary)' }}>
                 Recent Activity
-                <span className="font-mono-tabular text-xs font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+                <span className="tabular-nums text-xs font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
                   {data.recentActivity.length}
                 </span>
               </span>
@@ -645,7 +701,7 @@ export function ExecutiveDashboard() {
                       <span className="font-medium text-xs" style={{ color: 'var(--ink-primary)' }}>
                         {event.actorName}
                       </span>
-                      <span className="font-mono-tabular text-xs" style={{ color: 'var(--ink-muted)' }}>
+                      <span className="tabular-nums text-xs" style={{ color: 'var(--ink-muted)' }}>
                         {formatRelativeTime(event.createdAt)}
                       </span>
                     </div>
@@ -654,7 +710,7 @@ export function ExecutiveDashboard() {
                         <button
                           type="button"
                           onClick={() => openTask(event.taskId!)}
-                          className="font-mono-tabular font-medium underline mr-1"
+                          className="tabular-nums font-medium underline mr-1"
                           style={{ color: 'var(--accent-text)' }}
                         >
                           {event.taskKey}

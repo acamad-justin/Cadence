@@ -7,6 +7,7 @@ import {
   type ProjectRoleSlot,
   type WorkspaceMember,
 } from '@/domain/types';
+import { canAssignRoleSlotMember, isDeliveryRoleStaffed, isObserverRoleSlot } from '@/domain/role-staffing';
 import { formatApprovalCandidateLabel } from '@/domain/task-coverage';
 import { apiRequest } from '@/lib/api-client';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
@@ -57,6 +58,10 @@ export function ProjectResponsibilitiesBoard({
   const [editingSlotName, setEditingSlotName] = useState('');
   const [selectBySlot, setSelectBySlot] = useState<Record<string, string>>({});
   const [pendingTaskPrompt, setPendingTaskPrompt] = useState<PendingTaskAssignPrompt | null>(null);
+  const [personQuery, setPersonQuery] = useState('');
+  const [roleQuery, setRoleQuery] = useState('');
+  const [quickPersonId, setQuickPersonId] = useState<string | null>(null);
+  const [quickRoleIds, setQuickRoleIds] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     try {
@@ -128,6 +133,12 @@ export function ProjectResponsibilitiesBoard({
     if (!canManage || !memberId) return;
     const slotBefore = slots.find((s) => s.id === slotId);
     const member = members.find((m) => m.id === memberId);
+    if (!slotBefore || !member) return;
+    if (slotBefore.assignees.some(a => a.id === member.id)) return;
+    if (!canAssignRoleSlotMember(slotBefore, member.workspaceRole)) {
+      setError('Read-only viewers can only be assigned to Stakeholder or Observer roles.');
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -141,7 +152,7 @@ export function ProjectResponsibilitiesBoard({
 
       // Deliberately offer to assign waiting unowned tasks when filling a role (never auto-assign silently)
       const waitingTasks = updated.waitingTasks ?? slotBefore?.waitingTasks ?? [];
-      if (waitingTasks.length > 0 && member && member.workspaceRole !== 'viewer') {
+      if (waitingTasks.length > 0 && member && member.workspaceRole !== 'viewer' && !isObserverRoleSlot(updated)) {
         setPendingTaskPrompt({
           slotId,
           slotName: updated.name,
@@ -154,6 +165,43 @@ export function ProjectResponsibilitiesBoard({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to assign teammate.');
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickAssign = async () => {
+    if (!canManage || busy || !quickPersonId) return;
+    const person = members.find(m => m.id === quickPersonId);
+    if (!person) return;
+    const selected = slots.filter(s => quickRoleIds.includes(s.id)
+      && canAssignRoleSlotMember(s, person.workspaceRole)
+      && !s.assignees.some(a => a.id === person.id));
+    if (!selected.length) return;
+    setQuickPersonId(null);
+    setQuickRoleIds([]);
+    if (selected.length === 1) {
+      await assignMember(selected[0]!.id, person.id);
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    let added = 0;
+    let failure: string | null = null;
+    try {
+      for (const slot of selected) {
+        await apiRequest<ProjectRoleSlot>(`/api/projects/${projectId}/roles/${slot.id}/assignments`, {
+          method: 'POST',
+          body: JSON.stringify({ memberId: person.id }),
+        });
+        added++;
+      }
+      setNotice(`Assigned ${person.displayName} to ${added} roles. Existing task ownership is unchanged.`);
+    } catch (err) {
+      failure = `Assigned ${added} of ${selected.length} roles. ${err instanceof Error ? err.message : 'Unable to finish assignment.'}`;
+    } finally {
+      await load();
+      if (failure) setError(failure);
       setBusy(false);
     }
   };
@@ -272,15 +320,26 @@ export function ProjectResponsibilitiesBoard({
 
   const assignedMemberIds = new Set(slots.flatMap((s) => s.assignees.map((a) => a.id)));
   const unassignedPeople = members.filter((m) => !assignedMemberIds.has(m.id));
-  const vacantSlots = slots.filter((s) => s.assignees.length === 0);
-  const staffedSlots = slots.filter((s) => s.assignees.length > 0);
+  const vacantSlots = slots.filter((s) => !isObserverRoleSlot(s) && !isDeliveryRoleStaffed(s));
+  const staffedSlots = slots.filter(isDeliveryRoleStaffed);
+  const observerSlots = slots.filter(isObserverRoleSlot);
+  const roleNamesFor = (id: string) => slots.filter(s => s.assignees.some(a => a.id === id)).map(s => s.name);
+  const people = [...members].filter(m => [m.displayName, m.title, WORKSPACE_ROLE_LABELS[m.workspaceRole], ...roleNamesFor(m.id)]
+    .join(' ').toLowerCase().includes(personQuery.trim().toLowerCase()))
+    .sort((a,b) => Number(assignedMemberIds.has(a.id)) - Number(assignedMemberIds.has(b.id)) || a.displayName.localeCompare(b.displayName));
+  const roleMatches = (slot: ProjectRoleSlot) => slot.id === highlightRoleId || [slot.name, slot.description, ...slot.assignees.map(a => a.displayName)]
+    .join(' ').toLowerCase().includes(roleQuery.trim().toLowerCase());
+  const quickPerson = members.find(m => m.id === quickPersonId);
+  const availableQuickRoles = quickPerson ? slots.filter(s => canAssignRoleSlotMember(s, quickPerson.workspaceRole)
+    && !s.assignees.some(a => a.id === quickPerson.id)) : [];
 
   const renderSlotRow = (slot: ProjectRoleSlot) => {
-    const isVacant = slot.assignees.length === 0;
+    const observer = isObserverRoleSlot(slot);
+    const isVacant = !observer && !isDeliveryRoleStaffed(slot);
     const isDropActive = dragOverSlotId === slot.id;
     const isHighlighted = highlightRoleId === slot.id;
     const canDeleteSlot = canManage && slot.assignees.length === 0 && slot.taskCount === 0;
-    const availableToAdd = members.filter((m) => !slot.assignees.some((a) => a.id === m.id));
+    const availableToAdd = members.filter((m) => canAssignRoleSlotMember(slot, m.workspaceRole) && !slot.assignees.some((a) => a.id === m.id));
     const isEditing = editingSlotId === slot.id;
     const waitingTasks = slot.waitingTasks ?? [];
 
@@ -290,6 +349,8 @@ export function ProjectResponsibilitiesBoard({
         id={`role-row-${slot.id}`}
         onDragOver={(e) => {
           if (!canManage) return;
+          const dragged = members.find((m) => m.id === dragMemberId);
+          if (dragged && !canAssignRoleSlotMember(slot, dragged.workspaceRole)) return;
           e.preventDefault();
           if (dragOverSlotId !== slot.id) setDragOverSlotId(slot.id);
         }}
@@ -348,6 +409,7 @@ export function ProjectResponsibilitiesBoard({
               <h4 className="text-sm font-semibold" style={{ color: 'var(--ink-primary)' }}>
                 {slot.name}
               </h4>
+              {observer ? <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>Observer only</span> : null}
               {isVacant ? (
                 <span
                   className="text-xs font-medium"
@@ -378,12 +440,12 @@ export function ProjectResponsibilitiesBoard({
                         className="text-left hover:underline"
                         style={{ color: 'var(--ink-secondary)' }}
                       >
-                        <span className="font-mono-tabular mr-1" style={{ color: 'var(--accent-text)' }}>{wt.key}</span>
+                        <span className="tabular-nums mr-1" style={{ color: 'var(--accent-text)' }}>{wt.key}</span>
                         {wt.title}
                       </button>
                     ) : (
                       <span style={{ color: 'var(--ink-secondary)' }}>
-                        <span className="font-mono-tabular mr-1" style={{ color: 'var(--accent-text)' }}>{wt.key}</span>
+                        <span className="tabular-nums mr-1" style={{ color: 'var(--accent-text)' }}>{wt.key}</span>
                         {wt.title}
                       </span>
                     )}
@@ -419,6 +481,7 @@ export function ProjectResponsibilitiesBoard({
                 >
                   <MemberAvatar name={person.displayName} size="xs" />
                   <span className="font-medium min-w-0 [overflow-wrap:anywhere]">{person.displayName}</span>
+                  {person.workspaceRole === 'viewer' && !observer ? <span className="text-xs" style={{ color: 'var(--status-warn-text)' }}>Read-only · does not staff delivery</span> : null}
                   {canManage ? (
                     <button
                       type="button"
@@ -450,7 +513,7 @@ export function ProjectResponsibilitiesBoard({
               >
                 <option value="">Assign teammate...</option>
                 {availableToAdd.map((m) => (
-                  <option key={m.id} value={m.id}>{formatApprovalCandidateLabel(m.displayName, null, slots.filter(s => s.assignees.some(a => a.id === m.id)).map(s => s.name))}</option>
+                  <option key={m.id} value={m.id}>{formatApprovalCandidateLabel(m.displayName, null, roleNamesFor(m.id), m.title)}</option>
                 ))}
               </select>
               <button
@@ -530,11 +593,11 @@ export function ProjectResponsibilitiesBoard({
     <div className="cadence-responsibilities space-y-6 min-w-0">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="space-y-0.5">
-          <h2 className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
+          <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
             Staffing Plan
           </h2>
           <p className="text-xs max-w-2xl" style={{ color: 'var(--ink-secondary)' }}>
-            {staffedSlots.length} staffed · {vacantSlots.length} vacant. Responsibility labels organize delivery and never grant elevated workspace or approval permissions.
+            Responsibility labels organize delivery and never grant elevated workspace or approval permissions.
           </p>
         </div>
         {canManage && !addingRole ? (
@@ -555,6 +618,44 @@ export function ProjectResponsibilitiesBoard({
           {notice}
         </p>
       ) : null}
+
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs p-3 rounded" style={{ backgroundColor: 'var(--bg-subtle)', border: '1px solid var(--border-default)' }} aria-label="Staffing summary">
+        <span><strong className="tabular-nums" style={{ color: 'var(--ink-primary)' }}>{staffedSlots.length}/{staffedSlots.length + vacantSlots.length}</strong> delivery roles staffed</span>
+        <span style={{ color: vacantSlots.length ? 'var(--status-warn-text)' : 'var(--ink-muted)' }}><strong className="tabular-nums">{vacantSlots.length}</strong> vacant</span>
+        <span><strong className="tabular-nums">{assignedMemberIds.size}</strong> assigned people</span>
+        <span><strong className="tabular-nums">{unassignedPeople.length}</strong> unassigned people</span>
+        {observerSlots.length > 0 ? <span><strong className="tabular-nums">{observerSlots.length}</strong> observer roles</span> : null}
+      </div>
+
+      <ModalDialog open={Boolean(quickPerson)} onClose={() => { if (!busy) setQuickPersonId(null); }}
+        title={quickPerson ? `Assign roles to ${quickPerson.displayName}` : 'Assign roles'}
+        description="Choose new project responsibilities. Existing roles and task ownership will stay unchanged.">
+        {quickPerson ? (
+          <div className="space-y-4">
+            <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
+              Current: {roleNamesFor(quickPerson.id).join(', ') || 'No project role'}
+            </p>
+            {availableQuickRoles.length ? (
+              <ul className="space-y-1 max-h-72 overflow-y-auto">
+                {availableQuickRoles.map(s => (
+                  <li key={s.id}>
+                    <label className="flex cursor-pointer items-center gap-2.5 p-2 text-sm rounded hover:bg-(--bg-hover)">
+                      <input type="checkbox" checked={quickRoleIds.includes(s.id)}
+                        onChange={e => setQuickRoleIds(prev => e.target.checked ? [...prev, s.id] : prev.filter(id => id !== s.id))} />
+                      <span className="flex-1 min-w-0 break-words">{s.name}</span>
+                      <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>{isObserverRoleSlot(s) ? 'Observer' : isDeliveryRoleStaffed(s) ? 'Staffed' : 'Vacant'}</span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>No additional eligible roles. Read-only viewers may join Stakeholder or Observer roles.</p>}
+            <div className="flex flex-wrap justify-end gap-2 pt-2" style={{ borderTop: '1px solid var(--border-default)' }}>
+              <button type="button" onClick={() => setQuickPersonId(null)} className="cadence-btn-secondary">Cancel</button>
+              <button type="button" disabled={!quickRoleIds.length || busy} onClick={() => void handleQuickAssign()} className="cadence-btn-primary">{quickRoleIds.length ? `Assign ${quickRoleIds.length} role${quickRoleIds.length === 1 ? '' : 's'}` : 'Assign roles'}</button>
+            </div>
+          </div>
+        ) : null}
+      </ModalDialog>
 
       {/* Focused modal prompt after filling a role with waiting tasks */}
       <ModalDialog
@@ -593,7 +694,7 @@ export function ProjectResponsibilitiesBoard({
                         }
                       />
                       <span className="min-w-0">
-                        <span className="font-mono-tabular font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                        <span className="tabular-nums font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>
                           {t.key}
                         </span>
                         <span style={{ color: 'var(--ink-primary)' }}>{t.title}</span>
@@ -647,7 +748,7 @@ export function ProjectResponsibilitiesBoard({
               maxLength={60}
               value={newRoleName}
               onChange={(e) => setNewRoleName(e.target.value)}
-              placeholder="e.g. Security, Mobile, Documentation"
+              placeholder="e.g. Security, Mobile, Stakeholder"
               className="cadence-input w-full text-xs"
             />
           </div>
@@ -673,78 +774,86 @@ export function ProjectResponsibilitiesBoard({
         </form>
       ) : null}
 
-      {/* Unassigned teammates pool */}
-      <section className="py-3 space-y-2" style={{ borderTop: '1px solid var(--border-default)', borderBottom: '1px solid var(--border-default)' }} aria-label="Unassigned team members">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-primary)' }}>
-            Unassigned People ({unassignedPeople.length})
-          </h3>
-          {canManage && unassignedPeople.length > 0 ? (
-            <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-              Drag onto a role row, or use the dropdown on any role.
-            </span>
-          ) : null}
-        </div>
-        {unassignedPeople.length === 0 ? (
-          <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-            Everyone in the workspace holds at least one role on this project. People can still hold multiple roles using the dropdowns below.
-          </p>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {unassignedPeople.map((m) => (
-              <div
-                key={m.id}
-                draggable={canManage}
-                onDragStart={(e) => {
-                  setDragMemberId(m.id);
-                  e.dataTransfer.setData('text/plain', m.id);
-                  e.dataTransfer.effectAllowed = 'copy';
-                }}
-                onDragEnd={() => {
-                  setDragMemberId(null);
-                  setDragOverSlotId(null);
-                }}
-                className={`inline-flex max-w-full min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5 rounded text-xs ${canManage ? 'cursor-grab active:cursor-grabbing' : ''}`}
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  border: '1px solid var(--border-strong)',
-                  color: 'var(--ink-primary)',
-                }}
-              >
-                <MemberAvatar name={m.displayName} size="xs" />
-                <span className="font-medium min-w-0 [overflow-wrap:anywhere]">{m.displayName}</span>
-                <span className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                  {WORKSPACE_ROLE_LABELS[m.workspaceRole]}
-                </span>
-              </div>
-            ))}
+      <div className="grid gap-6 min-w-0 grid-cols-1 @min-[840px]:grid-cols-[minmax(220px,1fr)_minmax(0,2.25fr)] items-start">
+        {/* Every teammate remains available for multi-role assignments. */}
+        <section className="min-w-0 space-y-3" aria-label="Project staffing people">
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--ink-primary)' }}>People ({members.length})</h3>
+            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Unassigned teammates appear first. {canManage ? 'Drag a person onto a role or select Assign roles.' : 'View project responsibilities.'}</p>
           </div>
-        )}
-      </section>
-
-      {/* Vacant roles first */}
-      {vacantSlots.length > 0 ? (
-        <section className="space-y-1.5" aria-label="Vacant roles">
-          <h3 className="text-xs font-semibold" style={{ color: 'var(--status-warn-text)' }}>
-            Vacant Roles ({vacantSlots.length})
-          </h3>
-          <ul className="divide-y divide-(--border-default)" style={{ borderTop: '1px solid var(--border-strong)', borderBottom: '1px solid var(--border-default)' }}>
-            {vacantSlots.map(renderSlotRow)}
-          </ul>
+          <input value={personQuery} onChange={event => setPersonQuery(event.target.value)}
+            className="cadence-input w-full text-xs" aria-label="Search staffing people" placeholder="Search people, title or role..." />
+          <div className="max-h-72 @min-[840px]:max-h-[34rem] overflow-y-auto min-w-0 rounded" style={{ border: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
+            {people.length ? people.map(m => {
+              const personRoles = roleNamesFor(m.id);
+              const eligibleRoles = slots.filter(s => canAssignRoleSlotMember(s, m.workspaceRole));
+              const canAddRole = eligibleRoles.some(s => !s.assignees.some(a => a.id === m.id));
+              return (
+                <article key={m.id} draggable={canManage && !busy}
+                  onDragStart={e => {
+                    setDragMemberId(m.id);
+                    e.dataTransfer.setData('text/plain', m.id);
+                    e.dataTransfer.effectAllowed = 'copy';
+                  }}
+                  onDragEnd={() => { setDragMemberId(null); setDragOverSlotId(null); }}
+                  className={`p-3 space-y-2 min-w-0 ${canManage ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                  style={{ borderBottom: '1px solid var(--border-default)' }}>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <MemberAvatar name={m.displayName} size="xs" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-xs break-words leading-snug" style={{ color: 'var(--ink-primary)' }}>{m.displayName}</p>
+                      <p className="text-xs break-words mt-0.5" style={{ color: 'var(--ink-muted)' }}>{m.title?.trim() || WORKSPACE_ROLE_LABELS[m.workspaceRole]}{m.title?.trim() ? ` · ${WORKSPACE_ROLE_LABELS[m.workspaceRole]}` : ''}</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {personRoles.length ? personRoles.map(name => (
+                      <span key={name} className="rounded px-1.5 py-0.5 text-[11px] break-words max-w-full" style={{ backgroundColor: 'var(--bg-subtle)', border: '1px solid var(--border-default)', color: 'var(--ink-secondary)' }}>{name}</span>
+                    )) : <span className="text-xs font-medium" style={{ color: 'var(--status-warn-text)' }}>No project role</span>}
+                  </div>
+                  {canManage ? (
+                    <button type="button" disabled={busy || !canAddRole}
+                      onClick={() => { setQuickPersonId(m.id); setQuickRoleIds([]); }}
+                      className="cadence-btn-secondary px-2 py-1 min-h-8.5 text-xs"
+                      aria-label={`Assign roles to ${m.displayName}`}>
+                      {canAddRole ? 'Assign roles' : eligibleRoles.length ? 'All eligible roles assigned' : 'No eligible roles'}
+                    </button>
+                  ) : null}
+                </article>
+              );
+            }) : <p className="p-4 text-xs" style={{ color: 'var(--ink-muted)' }}>No people match this search.</p>}
+          </div>
+          {canManage ? <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Read-only viewers can only join Stakeholder or Observer roles. Role assignments do not change workspace permissions.</p> : null}
         </section>
-      ) : null}
 
-      {/* Staffed roles */}
-      {staffedSlots.length > 0 ? (
-        <section className="space-y-1.5" aria-label="Staffed roles">
-          <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-            Staffed Roles ({staffedSlots.length})
-          </h3>
-          <ul className="divide-y divide-(--border-default)" style={{ borderTop: '1px solid var(--border-strong)', borderBottom: '1px solid var(--border-default)' }}>
-            {staffedSlots.map(renderSlotRow)}
-          </ul>
-        </section>
-      ) : null}
+        {/* The inner role container controls row layout according to its own available width. */}
+        <div className="min-w-0 space-y-4 [container-type:inline-size]">
+          <div className="space-y-2">
+            <h3 className="text-sm font-semibold" style={{ color: 'var(--ink-primary)' }}>Roles ({slots.length})</h3>
+            <input value={roleQuery} onChange={event => setRoleQuery(event.target.value)}
+              className="cadence-input w-full text-xs" aria-label="Search staffing roles" placeholder="Search roles or assigned people..." />
+          </div>
+          {vacantSlots.filter(roleMatches).length > 0 ? (
+            <section className="space-y-1.5" aria-label="Vacant roles">
+              <h3 className="text-xs font-semibold" style={{ color: 'var(--status-warn-text)' }}>Vacant delivery roles ({vacantSlots.filter(roleMatches).length})</h3>
+              <ul className="divide-y divide-(--border-default)" style={{ borderTop: '1px solid var(--border-strong)', borderBottom: '1px solid var(--border-default)' }}>{vacantSlots.filter(roleMatches).map(renderSlotRow)}</ul>
+            </section>
+          ) : null}
+          {staffedSlots.filter(roleMatches).length > 0 ? (
+            <section className="space-y-1.5" aria-label="Staffed roles">
+              <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>Staffed delivery roles ({staffedSlots.filter(roleMatches).length})</h3>
+              <ul className="divide-y divide-(--border-default)" style={{ borderTop: '1px solid var(--border-strong)', borderBottom: '1px solid var(--border-default)' }}>{staffedSlots.filter(roleMatches).map(renderSlotRow)}</ul>
+            </section>
+          ) : null}
+          {observerSlots.filter(roleMatches).length > 0 ? (
+            <section className="space-y-1.5" aria-label="Observer roles">
+              <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>Observer roles ({observerSlots.filter(roleMatches).length})</h3>
+              <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Stakeholders and observers do not count toward delivery staffing.</p>
+              <ul className="divide-y divide-(--border-default)">{observerSlots.filter(roleMatches).map(renderSlotRow)}</ul>
+            </section>
+          ) : null}
+          {!slots.some(roleMatches) ? <p className="p-4 text-xs" style={{ color: 'var(--ink-muted)' }}>No roles match this search.</p> : null}
+        </div>
+      </div>
     </div>
   );
 }

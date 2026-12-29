@@ -139,7 +139,7 @@ export function DemoDataSection() {
       </div>
 
       {status ? (
-        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs pt-2 font-mono-tabular" style={{ borderTop: '1px solid var(--border-default)', color: 'var(--ink-secondary)' }}>
+        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs pt-2 tabular-nums" style={{ borderTop: '1px solid var(--border-default)', color: 'var(--ink-secondary)' }}>
           <span>
             Sample records:{' '}
             <strong style={{ color: 'var(--ink-primary)' }}>

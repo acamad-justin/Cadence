@@ -17,14 +17,14 @@ describe('import owner defaults', () => {
       await repo.assignMemberToRoleSlot(project.id, role('Backend'), paper.id, admin);
       await repo.assignMemberToRoleSlot(project.id, role('Frontend'), iced.id, admin);
       await repo.assignMemberToRoleSlot(project.id, role('Frontend'), paper.id, admin);
-      await repo.assignMemberToRoleSlot(project.id, role('QA'), viewer.id, admin);
+      await expect(repo.assignMemberToRoleSlot(project.id, role('QA'), viewer.id, admin)).rejects.toThrow(/Read-only viewers/);
       const existing = await repo.createTask({ projectId: project.id, title: 'Existing unowned task', status: 'backlog', responsibleRoleId: role('Backend') }, admin);
       const plan: ProjectPlanPayload = { roles: [{ name: 'Custom vacant role' }], phases: [], tasks: [
         { title: 'Backend first', responsibleRole: ' backend ' },
         { title: 'Backend second', responsibleRole: 'Backend' },
         { title: 'Shared frontend', responsibleRole: 'Frontend' },
         { title: 'Vacant database', responsibleRole: 'Database' },
-        { title: 'Viewer only QA', responsibleRole: 'QA' },
+        { title: 'Unstaffed QA', responsibleRole: 'QA' },
         { title: 'New vacant role', responsibleRole: 'Custom vacant role' },
         { title: 'Unspecified discipline' },
       ] };

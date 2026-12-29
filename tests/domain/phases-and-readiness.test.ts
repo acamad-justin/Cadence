@@ -166,7 +166,7 @@ describe('phases, estimates, readiness, and consolidated dashboard signals', () 
     expect(readiness.total).toBe(5);
     expect(readiness.met).toBe(2);
     expect(readiness.readyToLaunch).toBe(false);
-    expect(readiness.missingSummary).toBe('Backend role has 2 waiting task(s) and no assignee.');
+    expect(readiness.missingSummary).toBe('Backend role has 2 open task(s) without eligible delivery staffing.');
 
     const project = {
       id: 'p1',

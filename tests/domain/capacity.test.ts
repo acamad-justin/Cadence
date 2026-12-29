@@ -90,6 +90,31 @@ describe('capacity calculation', () => {
     expect(summary.loadBand).toBe('overloaded');
   });
 
+  it('counts unknown supporting estimates without inventing commitment hours', () => {
+    const tasks = [
+      makeTask({ id: 'support', primaryOwnerId: 'other', estimatedHours: null }),
+      makeTask({ id: 'own', primaryOwnerId: 'm1', estimatedHours: 8 }),
+    ];
+    const summary = calculateMemberCapacity(makeMember(), tasks, new Map([['m1', new Set(['support', 'own'])]]), [], now);
+    expect(summary.unestimatedActiveCount).toBe(1);
+    expect(summary.supportingHours).toBe(0);
+    expect(summary.committedHours).toBe(8);
+  });
+
+  it('includes only near-term Ready work and reserves active waiting work separately', () => {
+    const tasks = [
+      makeTask({ id: 'ready-soon', status: 'ready', dueDate: '2026-12-30', estimatedHours: 10 }),
+      makeTask({ id: 'ready-late', status: 'ready', dueDate: '2027-01-14', estimatedHours: 10 }),
+      makeTask({ id: 'ready-overdue', status: 'ready', dueDate: '2026-12-20', estimatedHours: 10 }),
+      makeTask({ id: 'waiting', status: 'review', estimatedHours: 8 }),
+    ];
+    const summary = calculateMemberCapacity(makeMember(), tasks, new Map(), [], now);
+    expect(summary.readyNearTermCount).toBe(2);
+    expect(summary.plannedNearTermHours).toBe(7);
+    expect(summary.waitingReviewQaReserveHours).toBe(4);
+    expect(summary.committedHours).toBe(11);
+  });
+
   it('marks out_of_office members with 0 effective capacity', () => {
     const member = makeMember({ availabilityStatus: 'out_of_office', weeklyCapacityHours: 32 });
     const summary = calculateMemberCapacity(member, [makeTask()], new Map(), [], now);

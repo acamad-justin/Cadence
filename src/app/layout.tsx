@@ -1,28 +1,13 @@
 import type { Metadata } from 'next';
-import { IBM_Plex_Mono, IBM_Plex_Sans, Newsreader } from 'next/font/google';
+import { Inter } from 'next/font/google';
 import type { ReactNode } from 'react';
 
 import { AppShell } from '@/components/shell/AppShell';
 import './globals.css';
 
-const newsreader = Newsreader({
+const inter = Inter({
   subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-serif',
-  display: 'swap',
-});
-
-const ibmPlexSans = IBM_Plex_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-sans',
-  display: 'swap',
-});
-
-const ibmPlexMono = IBM_Plex_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500'],
-  variable: '--font-mono',
+  variable: '--font-cadence',
   display: 'swap',
 });
 
@@ -44,6 +29,11 @@ const themeInitScript = `
       document.documentElement.setAttribute('data-theme', 'light');
     }
   } catch (e) {}
+  try {
+    if (localStorage.getItem('cadence_sidebar') === 'collapsed') {
+      document.documentElement.setAttribute('data-sidebar', 'collapsed');
+    }
+  } catch (e) {}
 })();
 `;
 
@@ -51,7 +41,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html
       lang="en"
-      className={`${newsreader.variable} ${ibmPlexSans.variable} ${ibmPlexMono.variable}`}
+      className={`${inter.variable}`}
       suppressHydrationWarning
     >
       <head>

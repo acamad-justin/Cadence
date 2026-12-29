@@ -59,7 +59,7 @@ function TaskRow({ task, onOpen }: { task: TaskListItem; onOpen: (id: string) =>
             className="text-left text-sm font-medium hover:underline wrap-break-word"
             style={{ color: 'var(--ink-primary)' }}
           >
-            <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+            <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
               {task.key}
             </span>
             {task.title}
@@ -88,10 +88,10 @@ function TaskRow({ task, onOpen }: { task: TaskListItem; onOpen: (id: string) =>
           ) : null}
           <span>{task.primaryOwner?.displayName ?? 'Unassigned'}</span>
           {task.estimatedHours !== null ? (
-            <span className="font-mono-tabular">{formatEstimate(task.estimatedHours, task.estimateUnit)}</span>
+            <span className="tabular-nums">{formatEstimate(task.estimatedHours, task.estimateUnit)}</span>
           ) : null}
           {task.dueDate ? (
-            <span className="font-mono-tabular">Due {formatShortDate(task.dueDate)}</span>
+            <span className="tabular-nums">Due {formatShortDate(task.dueDate)}</span>
           ) : null}
         </div>
       </div>
@@ -306,7 +306,7 @@ export function ProjectRoadmap({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
+          <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
             Roadmap
           </h2>
           <p className="text-xs mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
@@ -388,10 +388,10 @@ export function ProjectRoadmap({
                         <ChevronDownIcon
                           className={`w-4 h-4 shrink-0 transition-transform ${isCollapsed ? '-rotate-90' : ''}`}
                         />
-                        <span className="font-mono-tabular text-xs" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="tabular-nums text-xs" style={{ color: 'var(--ink-muted)' }}>
                           {phaseNumber}
                         </span>
-                        <h3 className="font-editorial text-lg font-medium" style={{ color: 'var(--ink-primary)' }}>
+                        <h3 className="text-lg font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
                           {phase.title}
                         </h3>
                       </button>
@@ -415,10 +415,10 @@ export function ProjectRoadmap({
                         compact
                       />
                       {phase.estimatedTimespan ? (
-                        <span className="font-mono-tabular">{phase.estimatedTimespan}</span>
+                        <span className="tabular-nums">{phase.estimatedTimespan}</span>
                       ) : null}
                       {phase.startDate || phase.targetDate ? (
-                        <span className="font-mono-tabular">
+                        <span className="tabular-nums">
                           {phase.startDate ? formatShortDate(phase.startDate) : 'TBD'} to {phase.targetDate ? formatShortDate(phase.targetDate) : 'TBD'}
                         </span>
                       ) : null}
@@ -551,7 +551,7 @@ export function ProjectRoadmap({
               />
               <h3 className="text-sm font-semibold" style={{ color: 'var(--ink-primary)' }}>
                 Unplanned
-                <span className="font-mono-tabular font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+                <span className="tabular-nums font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
                   {unplannedTasks.length}
                 </span>
               </h3>

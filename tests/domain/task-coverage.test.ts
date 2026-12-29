@@ -55,6 +55,8 @@ describe('approval candidate labels', () => {
 
   it('labels teammates without a project role without inventing one', () => {
     expect(formatApprovalCandidateLabel('New teammate', null, [])).toBe('New teammate (No project role)');
+    expect(formatApprovalCandidateLabel('New teammate', null, [], '  Database Engineer  ')).toBe('New teammate (Database Engineer · No project role)');
+    expect(formatApprovalCandidateLabel('New teammate', null, ['QA'], 'Database Engineer')).toBe('New teammate (QA)');
     expect(formatApprovalCandidateLabel('Multi-role teammate', undefined, ['Frontend', 'QA'])).toBe('Multi-role teammate (Frontend / QA)');
   });
 

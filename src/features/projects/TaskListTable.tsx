@@ -7,8 +7,8 @@ import { BlockedBadge, PriorityBadge, StatusBadge } from '@/components/ui/Badges
 
 export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpenTask: (id: string) => void }) {
   return (
-    <div className="cadence-surface overflow-hidden">
-      <div className="hidden md:block overflow-x-auto">
+    <div className="cadence-task-list cadence-surface">
+      <div className="cadence-task-list-scroll hidden md:block" role="region" aria-label="Task list table" tabIndex={0}>
         <table className="cadence-table min-w-215">
           <thead>
             <tr>
@@ -32,7 +32,7 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
                     className="text-left hover:underline block"
                     style={{ color: 'var(--ink-primary)' }}
                   >
-                    <span className="font-mono-tabular text-xs font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                    <span className="tabular-nums text-xs font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>
                       {t.key}
                     </span>
                     <span className="font-medium text-xs">{t.title}</span>
@@ -72,17 +72,17 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
                   <div>R: {t.reviewer?.displayName.replace(/^Demo\s+/i, '') ?? '-'}</div>
                   <div>QA: {t.qaOwner?.displayName.replace(/^Demo\s+/i, '') ?? '-'}</div>
                 </td>
-                <td className="text-right font-mono-tabular text-xs whitespace-nowrap" style={{ color: t.estimatedHours === null ? 'var(--ink-muted)' : 'var(--ink-primary)' }}>
+                <td className="text-right tabular-nums text-xs whitespace-nowrap" style={{ color: t.estimatedHours === null ? 'var(--ink-muted)' : 'var(--ink-primary)' }}>
                   {t.estimatedHours !== null ? formatEstimate(t.estimatedHours, t.estimateUnit) : 'Not set'}
                 </td>
-                <td className="font-mono-tabular text-xs whitespace-nowrap">{formatShortDate(t.dueDate)}</td>
+                <td className="tabular-nums text-xs whitespace-nowrap">{formatShortDate(t.dueDate)}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
 
-      <ul className="md:hidden divide-y divide-(--border-default)">
+      <ul className="cadence-task-list-scroll md:hidden divide-y divide-(--border-default)" aria-label="Task list" tabIndex={0}>
         {tasks.map((t) => (
           <li key={t.id} className="p-3.5 space-y-1.5">
             <div className="flex items-start justify-between gap-2">
@@ -92,7 +92,7 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
                 className="text-left text-xs font-medium hover:underline"
                 style={{ color: 'var(--ink-primary)' }}
               >
-                <span className="font-mono-tabular mr-1" style={{ color: 'var(--accent-text)' }}>
+                <span className="tabular-nums mr-1" style={{ color: 'var(--accent-text)' }}>
                   {t.key}
                 </span>
                 {t.title}
@@ -117,7 +117,7 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
             </div>
             <div className="flex flex-wrap justify-between gap-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
               <span>{t.phaseTitle ?? 'Unplanned'} · {t.primaryOwner?.displayName ?? 'Unassigned'}</span>
-              <span className="font-mono-tabular">
+              <span className="tabular-nums">
                 {t.estimatedHours !== null ? formatEstimate(t.estimatedHours, t.estimateUnit) : 'Not set'}
                 {t.dueDate ? ` · ${formatShortDate(t.dueDate)}` : ''}
               </span>

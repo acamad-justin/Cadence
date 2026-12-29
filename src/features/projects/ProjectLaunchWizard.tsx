@@ -8,9 +8,13 @@ import {
   PROJECT_LIFECYCLE_LABELS,
   PROJECT_SETUP_STEPS,
   type ProjectSetupStep,
+  type ProjectReadinessCheck,
   type ProjectWorkspaceData,
 } from '@/domain/types';
-import { isProjectSetupStepComplete } from '@/domain/readiness';
+import { conflictingApprovalTask, isProjectSetupStepComplete, roleReadinessBreakdown } from '@/domain/readiness';
+import { missingAssignment } from '@/domain/bulk-assignment';
+import { BulkAssignmentModal, type BulkAssignmentFocus } from './BulkAssignmentModal';
+import { RoleReadinessSummary } from './RoleReadinessSummary';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { CheckIcon, PlusIcon } from '@/components/ui/Icons';
@@ -29,6 +33,8 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
+  const [assignmentFocus, setAssignmentFocus] = useState<BulkAssignmentFocus | null>(null);
+  const [highlightRoleId, setHighlightRoleId] = useState<string | null>(null);
 
   const [step, setStep] = useState<ProjectSetupStep>('details');
   const [name, setName] = useState('');
@@ -150,7 +156,9 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
   if (error && !data) return <ErrorState message={error} onRetry={() => void load()} />;
   if (!data) return <ErrorState message="Project not found." />;
 
-  const { project, phases, tasks, permissions } = data;
+  const { project, phases, tasks, permissions, roleSlots } = data;
+  const roleBreakdown = roleReadinessBreakdown(roleSlots);
+  const missingAssignmentsCount = tasks.filter(missingAssignment).length;
   const alreadyLaunched = Boolean(project.setupCompletedAt) && ['active', 'completed'].includes(project.lifecycleStage);
   const currentIndex = PROJECT_SETUP_STEPS.findIndex((s) => s.id === step);
   const goPrev = () => {
@@ -162,14 +170,35 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
     if (next) void persistStep(next.id);
   };
 
+  function readinessAction(check: ProjectReadinessCheck) {
+    if (!permissions.canManageProject && check.required) return null;
+    const action = () => {
+      if (check.id === 'details') return void persistStep('details');
+      if (check.id === 'roadmap') return void persistStep('tasks');
+      if (check.id === 'staffing') {
+        setHighlightRoleId(roleBreakdown.incomplete[0]?.id ?? null);
+        return void persistStep('responsibilities');
+      }
+      if (!tasks.length) return void persistStep('tasks');
+      if (check.id === 'ownership') return setAssignmentFocus('owners');
+      if (check.id === 'gates') {
+        if (tasks.some(task => task.status !== 'done' && (!task.reviewerId || !task.qaOwnerId))) return setAssignmentFocus('coverage');
+        const conflicting = tasks.find(conflictingApprovalTask);
+        if (conflicting) return openTask(conflicting.id, { focusSection: 'gates' });
+      }
+    };
+    if (check.id === 'criteria' || check.id === 'blockers') return <Link href={check.href} className="cadence-btn-secondary text-xs shrink-0">{check.actionLabel}</Link>;
+    return <button type="button" onClick={action} className="cadence-btn-secondary text-xs shrink-0">{tasks.length === 0 && ['ownership', 'gates'].includes(check.id) ? 'Add tasks first' : check.actionLabel}</button>;
+  }
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p className="text-xs font-mono-tabular" style={{ color: 'var(--accent-text)' }}>
+          <p className="text-xs tabular-nums" style={{ color: 'var(--accent-text)' }}>
             {project.key} · {PROJECT_LIFECYCLE_LABELS[project.lifecycleStage]}
           </p>
-          <h1 className="font-editorial text-3xl font-medium leading-tight mt-0.5" style={{ color: 'var(--ink-primary)' }}>
+          <h1 className="text-3xl font-semibold tracking-tight leading-tight mt-0.5" style={{ color: 'var(--ink-primary)' }}>
             {alreadyLaunched ? `Setup for ${project.name}` : `Launch ${project.name}`}
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -207,9 +236,9 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                     fontWeight: active ? 600 : 400,
                   }}
                   aria-current={active ? 'step' : undefined}
-                  aria-label={`${s.number}. ${s.label}${completed ? ' (complete)' : ' (not complete)'}`}
+                  aria-label={`${s.number}. ${s.label}${completed ? ' (complete)' : s.id === 'phases' ? ' (not planned, optional)' : ' (not complete)'}`}
                 >
-                  <span className="font-mono-tabular text-[11px]">
+                  <span className="tabular-nums text-[11px]">
                     {completed ? <CheckIcon className="w-3.5 h-3.5" /> : s.number}
                   </span>
                   <span>{s.label}</span>
@@ -294,7 +323,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 </span>
               </span>
             </label>
-            <div className="flex justify-end gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-end gap-2 py-3" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               {permissions.canManageProject ? (
                 <button type="submit" disabled={saving} className="cadence-btn-primary text-xs">
                   {saving ? 'Saving...' : 'Save & continue'}
@@ -310,13 +339,15 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
 
         {step === 'responsibilities' ? (
           <div className="space-y-4">
+            <RoleReadinessSummary slots={roleSlots} />
             <ProjectResponsibilitiesBoard
               projectId={projectId}
+              highlightRoleId={highlightRoleId}
               canManage={permissions.canManageProject}
               onOpenTask={openTask}
               onChange={() => void load()}
             />
-            <div className="flex justify-between gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
               <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Phases</button>
             </div>
@@ -327,7 +358,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                Create custom phases with objectives, priorities, and dependencies. Phases can overlap.
+                Phases are optional. Group work into objectives and priorities, or continue to tasks. Phases can overlap.
               </p>
               {permissions.canManageProject ? (
                 <button type="button" onClick={() => setTemplateOpen(true)} className="cadence-btn-secondary text-xs">
@@ -348,7 +379,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 await load();
               }}
             />
-            <div className="flex justify-between gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
               <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Tasks</button>
             </div>
@@ -366,10 +397,10 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                   Plan tasks against vacant roles now, then assign individual owners, reviewers, and QA coverage when ready.
                 </p>
               </div>
-              <button type="button" onClick={() => openCreateTask(projectId, null)} className="cadence-btn-primary text-xs">
-                <PlusIcon className="w-3.5 h-3.5" />
-                <span>Add Task</span>
-              </button>
+              <div className="flex flex-wrap gap-2">
+                {permissions.canManageProject && missingAssignmentsCount > 0 ? <button type="button" onClick={() => setAssignmentFocus('all')} className="cadence-btn-secondary text-xs">Assign missing ({missingAssignmentsCount})</button> : null}
+                {permissions.canMutateTasks && <button type="button" onClick={() => openCreateTask(projectId, null)} className="cadence-btn-primary text-xs"><PlusIcon className="w-3.5 h-3.5" /><span>Add Task</span></button>}
+              </div>
             </div>
             {tasks.length === 0 ? (
               <p className="text-sm py-4" style={{ color: 'var(--ink-muted)' }}>
@@ -380,7 +411,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 {tasks.map((t) => (
                   <li key={t.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="min-w-0">
-                      <button type="button" onClick={() => openTask(t.id)} className="font-mono-tabular font-semibold underline mr-2" style={{ color: 'var(--accent-text)' }}>
+                      <button type="button" onClick={() => openTask(t.id)} className="tabular-nums font-semibold underline mr-2" style={{ color: 'var(--accent-text)' }}>
                         {t.key}
                       </button>
                       <span style={{ color: 'var(--ink-primary)' }}>{t.title}</span>
@@ -394,7 +425,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 ))}
               </ul>
             )}
-            <div className="flex justify-between gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
               <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Readiness check</button>
             </div>
@@ -407,10 +438,11 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               <h2 className="text-lg font-semibold" style={{ color: 'var(--ink-primary)' }}>
                 05. Readiness check
               </h2>
-              <span className="font-mono-tabular text-xs font-semibold" style={{ color: project.readiness.readyToLaunch ? 'var(--status-ok-text)' : 'var(--status-warn-text)' }}>
+              <span className="tabular-nums text-xs font-semibold" style={{ color: project.readiness.readyToLaunch ? 'var(--status-ok-text)' : 'var(--status-warn-text)' }}>
                 {project.readiness.met} of {project.readiness.total} required checks met
               </span>
             </div>
+            <RoleReadinessSummary slots={roleSlots} />
             <ul className="divide-y divide-(--border-default)" style={{ borderTop: '1px solid var(--border-default)', borderBottom: '1px solid var(--border-default)' }}>
               {project.readiness.checks.map((c) => (
                 <li key={c.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -432,15 +464,11 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                     </div>
                     <p style={{ color: 'var(--ink-secondary)' }}>{c.detail}</p>
                   </div>
-                  {!c.met ? (
-                    <Link href={c.href} className="cadence-btn-secondary text-xs shrink-0">
-                      {c.actionLabel}
-                    </Link>
-                  ) : null}
+                  {!c.met ? readinessAction(c) : null}
                 </li>
               ))}
             </ul>
-            <div className="flex justify-between gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
               <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Launch</button>
             </div>
@@ -464,7 +492,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 {project.readiness.checks.filter((check) => check.required && !check.met).map((check) => (
                   <li key={check.id} className="flex flex-wrap items-center justify-between gap-2 py-2" style={{ borderBottom: '1px solid var(--border-default)' }}>
                     <span style={{ color: 'var(--status-warn-text)' }}>{check.detail}</span>
-                    <Link href={check.href} className="cadence-btn-secondary text-xs shrink-0">{check.actionLabel}</Link>
+                    {readinessAction(check)}
                   </li>
                 ))}
               </ul>
@@ -472,22 +500,22 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
             <dl className="grid grid-cols-2 gap-3 text-xs p-4 rounded" style={{ backgroundColor: 'var(--bg-subtle)', border: '1px solid var(--border-default)' }}>
               <div>
                 <dt style={{ color: 'var(--ink-muted)' }}>Phases</dt>
-                <dd className="font-mono-tabular font-semibold mt-0.5">{phases.length}</dd>
+                <dd className="tabular-nums font-semibold mt-0.5">{phases.length}</dd>
               </div>
               <div>
                 <dt style={{ color: 'var(--ink-muted)' }}>Tasks planned</dt>
-                <dd className="font-mono-tabular font-semibold mt-0.5">{tasks.length}</dd>
+                <dd className="tabular-nums font-semibold mt-0.5">{tasks.length}</dd>
               </div>
               <div>
                 <dt style={{ color: 'var(--ink-muted)' }}>Target date</dt>
-                <dd className="font-mono-tabular font-semibold mt-0.5">{formatShortDate(project.targetDate)}</dd>
+                <dd className="tabular-nums font-semibold mt-0.5">{formatShortDate(project.targetDate)}</dd>
               </div>
               <div>
                 <dt style={{ color: 'var(--ink-muted)' }}>Evidence required</dt>
                 <dd className="font-semibold mt-0.5">{project.requireReviewEvidence ? 'Yes (link before Review)' : 'Optional'}</dd>
               </div>
             </dl>
-            <div className="flex justify-between gap-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
               <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
               {alreadyLaunched ? (
                 <Link href={`/projects/${projectId}`} className="cadence-btn-primary text-xs">Open project</Link>
@@ -501,6 +529,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
         ) : null}
       </section>
 
+      {assignmentFocus && <BulkAssignmentModal data={data} focus={assignmentFocus} onClose={() => setAssignmentFocus(null)} onApplied={async () => { notifyDataChanged(); await load(); }} />}
       <ProjectTemplateModal
         open={templateOpen}
         onClose={() => setTemplateOpen(false)}

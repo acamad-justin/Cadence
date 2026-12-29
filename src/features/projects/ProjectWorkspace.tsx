@@ -30,6 +30,11 @@ import {
 } from './ProjectLaunchGuide';
 import { ProjectRoadmap } from './ProjectRoadmap';
 import { ProjectTemplateModal } from './ProjectTemplateModal';
+import { BulkAssignmentModal, type BulkAssignmentFocus } from './BulkAssignmentModal';
+import { RoleReadinessSummary } from './RoleReadinessSummary';
+import { conflictingApprovalTask, roleReadinessBreakdown } from '@/domain/readiness';
+import { missingAssignment } from '@/domain/bulk-assignment';
+import { isDeliveryRoleVacant } from '@/domain/role-staffing';
 import { TaskBoard } from './TaskBoard';
 import { TaskListTable } from './TaskListTable';
 
@@ -63,6 +68,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
 
   const [milestoneModalOpen, setMilestoneModalOpen] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [bulkAssignmentsOpen, setBulkAssignmentsOpen] = useState<BulkAssignmentFocus | null>(null);
   const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
   const [tplName, setTplName] = useState('');
   const [tplDesc, setTplDesc] = useState('');
@@ -85,6 +91,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
     const phaseParam = params.get('phase');
     const roleParam = params.get('role');
     const taskParam = params.get('task');
+    const assignmentParam = params.get('assign');
     Promise.resolve().then(() => {
       if (tabParam === 'roadmap' || tabParam === 'tasks' || tabParam === 'responsibilities' || tabParam === 'overview') {
         setActiveTab(tabParam);
@@ -112,6 +119,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
         setBlockedOnly(true);
         setActiveTab('tasks');
       }
+      if (assignmentParam === 'owners' || assignmentParam === 'coverage') setBulkAssignmentsOpen(assignmentParam);
       if (taskParam) {
         openTask(taskParam);
       }
@@ -297,6 +305,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
   if (!data) return <EmptyState title="Project not found" description="Return to the projects directory." />;
 
   const { project, milestones, members, roleSlots, phases, permissions } = data;
+  const missingAssignmentsCount = data.tasks.filter(missingAssignment).length;
   const hs = project.healthSummary;
   const startedTaskCount = data.tasks.filter((t) =>
     ['in_progress', 'review', 'qa', 'done'].includes(t.status)
@@ -312,17 +321,17 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
           : null;
 
   return (
-    <div className="space-y-6">
+    <div className={activeTab === 'tasks' ? 'cadence-task-workspace' : 'space-y-6'}>
       {/* Editorial Header */}
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--ink-muted)' }}>
             <Link href="/projects" className="hover:underline">Projects</Link>
             <span aria-hidden="true">/</span>
-            <span className="font-mono-tabular">{project.key}</span>
+            <span className="tabular-nums">{project.key}</span>
           </div>
           <div className="flex items-center gap-2.5 flex-wrap">
-            <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+            <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
               {project.name}
             </h1>
             <span
@@ -347,6 +356,9 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {permissions.canManageProject && missingAssignmentsCount > 0 ? (
+            <button type="button" onClick={() => setBulkAssignmentsOpen('all')} className="cadence-btn-secondary text-xs">Assign missing ({missingAssignmentsCount})</button>
+          ) : null}
           {permissions.canManageProject ? (
             <button type="button" onClick={() => setTemplateModalOpen(true)} className="cadence-btn-secondary text-xs">
               Import template
@@ -387,6 +399,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
           phaseCount={phases.length}
           taskCount={data.tasks.length}
           unownedOpenCount={project.unownedTaskCount}
+          missingCoverageCount={data.tasks.filter(task => task.status !== 'done' && (!task.reviewerId || !task.qaOwnerId)).length}
           startedTaskCount={startedTaskCount}
           canManageProject={permissions.canManageProject}
           canMutateTasks={permissions.canMutateTasks}
@@ -395,7 +408,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
             setOpenCreatePhaseNonce((n) => n + 1);
           }}
           onAddTask={() => openCreateTask(project.id, phases[0]?.id ?? null)}
-          onOpenResponsibilities={() => setActiveTab('responsibilities')}
+          onOpenResponsibilities={() => setBulkAssignmentsOpen('all')}
           onStartFirstTask={() => {
             const firstReady = data.tasks.find((t) => (t.status === 'ready' || t.status === 'backlog') && t.primaryOwnerId) ?? data.tasks[0];
             if (firstReady) openTask(firstReady.id);
@@ -471,7 +484,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
             }
           />
         ) : (
-          <div className="space-y-4">
+          <div className="cadence-task-pane">
             <section className="flex flex-wrap items-center gap-2 pb-3" style={{ borderBottom: '1px solid var(--border-default)' }} aria-label="Task search and filters">
               <div className="flex-1 min-w-48">
                 <label htmlFor="pw-search" className="sr-only">Search tasks</label>
@@ -606,7 +619,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                     <option value="all">All roles</option>
                     {roleSlots.map((rs) => (
                       <option key={rs.id} value={rs.id}>
-                        {rs.name}{rs.assignees.length === 0 ? ' (vacant)' : ''}
+                        {rs.name}{isDeliveryRoleVacant(rs) ? ' (vacant)' : ''}
                       </option>
                     ))}
                   </select>
@@ -631,10 +644,14 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                   </button>
                 }
               />
-            ) : viewMode === 'board' ? (
-              <TaskBoard tasks={filteredTasks} onOpenTask={openTask} />
             ) : (
-              <TaskListTable tasks={filteredTasks} onOpenTask={openTask} />
+              <div className="cadence-task-results">
+                {viewMode === 'board' ? (
+                  <TaskBoard tasks={filteredTasks} onOpenTask={openTask} />
+                ) : (
+                  <TaskListTable tasks={filteredTasks} onOpenTask={openTask} />
+                )}
+              </div>
             )}
           </div>
         )
@@ -659,11 +676,12 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             <section className="lg:col-span-7 space-y-4">
               <div className="flex items-center justify-between gap-2 pb-2" style={{ borderBottom: '1px solid var(--border-strong)' }}>
-                <h2 className="font-editorial text-xl font-medium">Readiness Checklist</h2>
-                <span className="font-mono-tabular text-xs" style={{ color: 'var(--ink-secondary)' }}>
+                <h2 className="text-xl font-semibold tracking-tight">Readiness Checklist</h2>
+                <span className="tabular-nums text-xs" style={{ color: 'var(--ink-secondary)' }}>
                   {project.readiness.met}/{project.readiness.total} met
                 </span>
               </div>
+              <RoleReadinessSummary slots={roleSlots} />
               <ul className="space-y-2.5">
                 {project.readiness.checks.map((check) => (
                   <li key={check.id} className="flex items-start justify-between gap-3 text-sm">
@@ -689,10 +707,24 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                         <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>{check.detail}</p>
                       </div>
                     </div>
-                    {!check.met ? (
-                      <Link href={check.href} className="text-xs underline shrink-0" style={{ color: 'var(--accent-text)' }}>
-                        {check.actionLabel}
-                      </Link>
+                    {!check.met && permissions.canManageProject ? (
+                      check.id === 'staffing' || check.id === 'ownership' || check.id === 'gates' ? (
+                        <button type="button" className="text-xs underline shrink-0" style={{ color: 'var(--accent-text)' }} onClick={() => {
+                          if (check.id === 'staffing') {
+                            setHighlightRoleId(roleReadinessBreakdown(roleSlots).incomplete[0]?.id ?? null);
+                            setActiveTab('responsibilities');
+                          } else if (!data.tasks.length) {
+                            openCreateTask(project.id, null);
+                          } else if (check.id === 'ownership') {
+                            setBulkAssignmentsOpen('owners');
+                          } else if (data.tasks.some(task => task.status !== 'done' && (!task.reviewerId || !task.qaOwnerId))) {
+                            setBulkAssignmentsOpen('coverage');
+                          } else {
+                            const conflict = data.tasks.find(conflictingApprovalTask);
+                            if (conflict) openTask(conflict.id, { focusSection: 'gates' });
+                          }
+                        }}>{!data.tasks.length && check.id !== 'staffing' ? 'Add tasks first' : check.actionLabel}</button>
+                      ) : <Link href={check.href} className="text-xs underline shrink-0" style={{ color: 'var(--accent-text)' }}>{check.actionLabel}</Link>
                     ) : null}
                   </li>
                 ))}
@@ -712,12 +744,12 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
 
             <section className="lg:col-span-5 space-y-4">
               <div className="pb-2" style={{ borderBottom: '1px solid var(--border-strong)' }}>
-                <h2 className="font-editorial text-xl font-medium">Execution & Status</h2>
+                <h2 className="text-xl font-semibold tracking-tight">Execution & Status</h2>
               </div>
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span style={{ color: 'var(--ink-secondary)' }}>Completed tasks</span>
-                  <span className="font-mono-tabular font-medium">
+                  <span className="tabular-nums font-medium">
                     {hs.totalTasks === 0 ? 'No tasks yet' : `${hs.doneTasks} of ${hs.totalTasks}`}
                   </span>
                 </div>
@@ -727,7 +759,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
               <div className="grid grid-cols-2 gap-3 pt-2 text-xs">
                 <div>
                   <p style={{ color: 'var(--ink-muted)' }}>Target Date</p>
-                  <p className="font-mono-tabular font-medium mt-0.5">{formatShortDate(project.targetDate)}</p>
+                  <p className="tabular-nums font-medium mt-0.5">{formatShortDate(project.targetDate)}</p>
                 </div>
                 <div>
                   <p style={{ color: 'var(--ink-muted)' }}>Project Health</p>
@@ -832,7 +864,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                   {milestones.map((ms) => (
                     <li key={ms.id} className="py-2 flex items-center justify-between gap-2">
                       <span className="font-medium">{ms.title}</span>
-                      <span className="font-mono-tabular text-xs" style={{ color: 'var(--ink-muted)' }}>
+                      <span className="tabular-nums text-xs" style={{ color: 'var(--ink-muted)' }}>
                         {ms.doneTasks}/{ms.totalTasks} · {formatShortDate(ms.targetDate)}
                       </span>
                     </li>
@@ -877,7 +909,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                         <button
                           type="button"
                           onClick={() => openTask(ev.taskId!)}
-                          className="font-mono-tabular font-semibold underline mr-1"
+                          className="tabular-nums font-semibold underline mr-1"
                           style={{ color: 'var(--accent-text)' }}
                         >
                           {ev.taskKey}
@@ -885,7 +917,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                       ) : null}
                       {ev.summary}
                     </span>
-                    <span className="font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                    <span className="tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                       {formatRelativeTime(ev.createdAt)}
                     </span>
                   </li>
@@ -943,6 +975,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
         </form>
       </ModalDialog>
 
+      {permissions.canManageProject && bulkAssignmentsOpen && <BulkAssignmentModal data={data} focus={bulkAssignmentsOpen} onClose={() => setBulkAssignmentsOpen(null)} onApplied={async () => { notifyDataChanged(); await load(); }} />}
       <ProjectTemplateModal
         open={templateModalOpen}
         onClose={() => setTemplateModalOpen(false)}

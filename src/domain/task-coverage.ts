@@ -35,8 +35,10 @@ export function eligibleCoverageApprovers(task: CoverageCandidatesTask, otherGat
 export function formatApprovalCandidateLabel(
   displayName: string,
   projectRole: ProjectRole | null | undefined,
-  roleSlotNames: readonly string[]
+  roleSlotNames: readonly string[],
+  jobTitle?: string | null
 ): string {
   const roles = Array.from(new Set(roleSlotNames.map(name => name.trim()).filter(Boolean)));
-  return displayName + ' (' + (roles.length ? roles.join(' / ') : (projectRole ? PROJECT_ROLE_LABELS[projectRole] : 'No project role')) + ')';
+  const fallback = jobTitle?.trim() ? `${jobTitle.trim()} · No project role` : 'No project role';
+  return displayName + ' (' + (roles.length ? roles.join(' / ') : (projectRole ? PROJECT_ROLE_LABELS[projectRole] : fallback)) + ')';
 }

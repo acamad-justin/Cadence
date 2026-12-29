@@ -13,10 +13,13 @@ import {
   PlusIcon,
   ProjectsIcon,
   SettingsIcon,
+  SidebarToggleIcon,
+  SignInIcon,
   SunMoonIcon,
   TeamIcon,
 } from '@/components/ui/Icons';
 import { DemoTag } from '@/components/ui/Badges';
+import { InboxControl } from '@/features/inbox/InboxControl';
 import { CadenceWordmark } from '@/components/ui/CadenceMark';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
 import { SetupWizard } from '@/features/onboarding/SetupWizard';
@@ -74,6 +77,46 @@ function ThemeToggle() {
   );
 }
 
+function subscribeSidebar(callback: () => void) {
+  const observer = new MutationObserver(callback);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-sidebar'] });
+  return () => observer.disconnect();
+}
+
+function getSidebarSnapshot() {
+  return document.documentElement.getAttribute('data-sidebar') === 'collapsed';
+}
+
+function SidebarToggle() {
+  const collapsed = useSyncExternalStore(subscribeSidebar, getSidebarSnapshot, () => false);
+  const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+
+  const toggle = () => {
+    const next = collapsed ? 'expanded' : 'collapsed';
+    document.documentElement.setAttribute('data-sidebar', next);
+    try {
+      localStorage.setItem('cadence_sidebar', next);
+    } catch {
+      // The current choice still works if browser storage is unavailable.
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      className="hidden lg:inline-flex size-9 shrink-0 items-center justify-center rounded hover:bg-(--bg-hover)"
+      style={{ color: 'var(--ink-secondary)' }}
+      onClick={toggle}
+      aria-label={label}
+      aria-controls="cadence-desktop-sidebar"
+      aria-expanded={!collapsed}
+      title={label}
+    >
+      <SidebarToggleIcon collapsed={collapsed} className="size-5" />
+    </button>
+  );
+}
+
 function ShellFrame({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -93,6 +136,9 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const [switchingPersona, setSwitchingPersona] = useState(false);
 
   const actor = session?.actor ?? null;
+  const deliveryRoles = [...new Set(Object.values(session?.projectRoleNames ?? {}).flat())];
+  const actorAccessLabel = actor?.workspaceRole === 'admin' ? 'Admin (Lead access)' : actor ? WORKSPACE_ROLE_LABELS[actor.workspaceRole] : '';
+  const actorProfileLabel = actor ? [actor.displayName, actorAccessLabel, actor.title, ...deliveryRoles].filter(Boolean).join(' · ') : '';
   const isViewer = actor?.workspaceRole === 'viewer';
   const isDeliveryMember = actor?.workspaceRole === 'member';
   const homeHref = isDeliveryMember ? '/my-work' : '/overview';
@@ -158,10 +204,10 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const sidebarContent = (
     <div className="flex flex-col h-full min-h-0">
       <div
-        className="h-14 px-4 flex items-center justify-between shrink-0"
+        className="cadence-sidebar-brand-row h-14 px-4 flex items-center justify-between shrink-0"
         style={{ borderBottom: '1px solid var(--border-default)' }}
       >
-        <Link href={homeHref} aria-label="Cadence home">
+        <Link href={homeHref} aria-label="Cadence home" title="Cadence home">
           <CadenceWordmark />
         </Link>
         <button
@@ -175,8 +221,8 @@ function ShellFrame({ children }: { children: ReactNode }) {
         </button>
       </div>
 
-      <nav className="flex-1 min-h-0 overflow-y-auto px-2.5 py-4 space-y-0.5" aria-label="Primary navigation">
-        {NAV_ITEMS.map(({ href, label, Icon }) => {
+      <nav className="cadence-sidebar-nav flex-1 min-h-0 overflow-y-auto px-2.5 py-4 space-y-0.5" aria-label="Primary navigation">
+        {NAV_ITEMS.filter(({ href }) => !isViewer || href !== '/my-work').map(({ href, label, Icon }) => {
           const active =
             href === '/overview'
               ? pathname === '/overview' || (pathname === '/' && !isDeliveryMember)
@@ -187,7 +233,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
             <Link
               key={href}
               href={href}
-              className="flex items-center gap-2.5 px-3 py-2 text-sm rounded transition-colors cadence-tap-target"
+              className="cadence-sidebar-link flex items-center gap-2.5 px-3 py-2 text-sm rounded transition-colors cadence-tap-target"
               style={{
                 backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
                 color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
@@ -195,30 +241,33 @@ function ShellFrame({ children }: { children: ReactNode }) {
                 borderLeft: active ? '2px solid var(--accent-fill)' : '2px solid transparent',
               }}
               aria-current={active ? 'page' : undefined}
+              aria-label={label}
+              title={label}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{label}</span>
+              <span className="cadence-sidebar-label truncate">{label}</span>
             </Link>
           );
         })}
       </nav>
 
-      <div className="p-3 shrink-0" style={{ borderTop: '1px solid var(--border-default)' }}>
+      <div className="cadence-sidebar-footer p-3 shrink-0" style={{ borderTop: '1px solid var(--border-default)' }}>
         {actor ? (
-          <div className="flex items-center gap-2.5 px-1">
+          <div className="cadence-sidebar-account flex items-center gap-2.5 px-1" role="group" aria-label={actorProfileLabel} title={actorProfileLabel}>
             <MemberAvatar name={actor.displayName} size="md" />
-            <div className="min-w-0">
+            <div className="cadence-sidebar-label min-w-0">
               <p className="text-xs font-semibold truncate" style={{ color: 'var(--ink-primary)' }}>
                 {actor.displayName}
               </p>
               <p className="text-[11px] truncate" style={{ color: 'var(--ink-secondary)' }}>
-                {WORKSPACE_ROLE_LABELS[actor.workspaceRole]} · {actor.title}
+                {actorAccessLabel}{actor.title ? ' · ' + actor.title : ''}
               </p>
             </div>
           </div>
         ) : (
-          <Link href="/login" className="cadence-btn-secondary w-full text-xs">
-            Sign in
+          <Link href="/login" className="cadence-sidebar-signin cadence-btn-secondary w-full text-xs" aria-label="Sign in" title="Sign in">
+            <SignInIcon className="cadence-sidebar-signin-icon size-4" />
+            <span className="cadence-sidebar-label">Sign in</span>
           </Link>
         )}
       </div>
@@ -229,7 +278,8 @@ function ShellFrame({ children }: { children: ReactNode }) {
     <div className="h-dvh flex overflow-hidden bg-(--bg-canvas)">
       {/* Fixed Desktop rail */}
       <aside
-        className="hidden lg:flex lg:flex-col lg:w-56 lg:shrink-0 h-full min-h-0"
+        id="cadence-desktop-sidebar"
+        className="cadence-desktop-sidebar hidden lg:flex lg:flex-col lg:w-56 lg:shrink-0 h-full min-h-0"
         style={{ backgroundColor: 'var(--bg-surface)', borderRight: '1px solid var(--border-default)' }}
       >
         {sidebarContent}
@@ -310,6 +360,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
             >
               <MenuIcon />
             </button>
+            <SidebarToggle />
             <p className="text-xs font-medium truncate" style={{ color: 'var(--ink-secondary)' }}>
               {loading ? 'Loading workspace...' : (session?.workspace?.name ?? 'Private Operations Workspace')}
             </p>
@@ -341,13 +392,14 @@ function ShellFrame({ children }: { children: ReactNode }) {
             {session?.mode === 'supabase' && actor ? (
               <button type="button" className="cadence-btn-secondary text-xs" disabled={signingOut} onClick={() => void signOut()}>{signingOut ? 'Signing out...' : 'Sign out'}</button>
             ) : null}
+            <InboxControl />
             <ThemeToggle />
           </div>
         </header>
         {signOutError ? <p className="px-4 py-2 text-xs" role="alert" style={{ color: 'var(--status-danger-text)' }}>{signOutError}</p> : null}
 
         <main ref={contentScrollRef} className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden">
-          <div className="p-4 lg:p-6 max-w-360 w-full mx-auto min-w-0">
+          <div className="cadence-main-content p-4 lg:p-6 max-w-360 w-full mx-auto min-w-0">
           {session?.mode === 'unconfigured' ? (
             <div
               className="cadence-surface p-6 max-w-2xl mx-auto mt-8"
@@ -356,7 +408,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
               <h1 className="text-lg font-semibold">Workspace configuration required</h1>
               <p className="text-sm mt-2">{session.setupMessage}</p>
               <p className="text-xs mt-3">
-                Copy <code className="font-mono-tabular">.env.example</code> to <code className="font-mono-tabular">.env.local</code>, configure Supabase Auth credentials or enable <code className="font-mono-tabular">CADENCE_DEMO_MODE=true</code> for local development, and restart the server.
+                Copy <code className="tabular-nums">.env.example</code> to <code className="tabular-nums">.env.local</code>, configure Supabase Auth credentials or enable <code className="tabular-nums">CADENCE_DEMO_MODE=true</code> for local development, and restart the server.
               </p>
             </div>
           ) : session?.mode === 'supabase' && !session.actor ? (

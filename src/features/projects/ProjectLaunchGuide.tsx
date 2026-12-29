@@ -9,6 +9,7 @@ interface ProjectLaunchGuideProps {
   phaseCount: number;
   taskCount: number;
   unownedOpenCount: number;
+  missingCoverageCount: number;
   startedTaskCount: number;
   canManageProject: boolean;
   canMutateTasks: boolean;
@@ -61,6 +62,7 @@ export function ProjectLaunchGuide({
   phaseCount,
   taskCount,
   unownedOpenCount,
+  missingCoverageCount,
   startedTaskCount,
   canManageProject,
   canMutateTasks,
@@ -74,9 +76,9 @@ export function ProjectLaunchGuide({
 
   const step1Done = phaseCount > 0;
   const step2Done = taskCount > 0;
-  const step3Done = taskCount > 0 && unownedOpenCount === 0;
+  const step3Done = taskCount > 0 && unownedOpenCount === 0 && missingCoverageCount === 0;
   const step4Done = startedTaskCount > 0;
-  const allDone = step1Done && step2Done && step3Done && step4Done;
+  const allDone = step2Done && step3Done && step4Done;
 
   if (allDone || dismissed || locallyHidden) return null;
 
@@ -84,9 +86,9 @@ export function ProjectLaunchGuide({
     {
       id: 'phases',
       code: '01',
-      label: 'Plan phases',
+      label: 'Plan phases (optional)',
       done: step1Done,
-      detail: step1Done ? `${phaseCount} planned` : 'Group upcoming work',
+      detail: step1Done ? `${phaseCount} planned` : 'Not planned · optional',
       actionLabel: 'Add phase',
       onAction: onAddPhase,
       available: canManageProject,
@@ -104,14 +106,14 @@ export function ProjectLaunchGuide({
     {
       id: 'owners',
       code: '03',
-      label: 'Assign owners',
+      label: 'Assign owners and coverage',
       done: step3Done,
       detail: !step2Done
         ? 'Waiting for tasks'
         : unownedOpenCount > 0
           ? `${unownedOpenCount} need an owner`
-          : 'All open tasks owned',
-      actionLabel: 'Assign owners',
+          : missingCoverageCount > 0 ? `${missingCoverageCount} need approval coverage` : 'All open tasks assigned',
+      actionLabel: 'Assign missing',
       onAction: onOpenResponsibilities,
       available: canManageProject,
     },
@@ -127,7 +129,7 @@ export function ProjectLaunchGuide({
     },
   ];
 
-  const nextStep = steps.find((s) => !s.done) ?? null;
+  const nextStep = steps.find((s) => !s.done && s.id !== 'phases') ?? null;
 
   return (
     <section
@@ -192,7 +194,7 @@ export function ProjectLaunchGuide({
                   </span>
                 ) : (
                   <span
-                    className="font-mono-tabular text-[11px] font-medium"
+                    className="tabular-nums text-[11px] font-medium"
                     style={{ color: isNext ? 'var(--accent-text)' : 'var(--ink-muted)' }}
                   >
                     {step.code}
@@ -208,7 +210,7 @@ export function ProjectLaunchGuide({
               <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
                 {step.detail}
               </p>
-              {!step.done && step.available && isNext ? (
+              {!step.done && step.available && (isNext || step.id === 'phases') ? (
                 <button
                   type="button"
                   onClick={step.onAction}

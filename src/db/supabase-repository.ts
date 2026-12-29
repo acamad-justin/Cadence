@@ -10,6 +10,7 @@ import {
   canCreateProject,
   canDeleteTask,
   canManageInvitations,
+  canManageWorkspaceRole,
   canManageProject,
   canMutateProjectTasks,
   canQaTask,
@@ -58,6 +59,7 @@ import {
   type WorkspaceMember,
   type WorkspaceRole,
 } from '@/domain/types';
+import { canAssignRoleSlotMember, isObserverRoleSlot, isDeliveryRoleVacant } from '@/domain/role-staffing';
 import { canDecideExtension, canRequestExtension, mapTaskExtension, type TaskExtensionState, type CreateExtensionInput, type DecideExtensionInput } from '@/domain/extensions';
 import { getTransitionOptionsForActor, validateTaskTransition, wouldCreateDependencyCycle } from '@/domain/workflow';
 import { detectEvidenceKind } from '@/integrations/registry';
@@ -268,6 +270,9 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     if (!canManageInvitations(actor)) {
       throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can add workspace members.');
     }
+    if (!canManageWorkspaceRole(actor, input.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can grant Admin or Lead access.');
+    }
     const workspace = await this.getWorkspace();
     const { data, error } = await this.client
       .from('workspace_members')
@@ -303,6 +308,11 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     if (!canManageInvitations(actor)) {
       throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can edit member profiles.');
     }
+    const target = await this.getMemberById(memberId);
+    if (!target) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Member not found.');
+    if (!canManageWorkspaceRole(actor, target.workspaceRole) || !canManageWorkspaceRole(actor, input.workspaceRole ?? target.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+    }
     const { error } = await this.client.rpc('cadence_update_planning_member', {
       p_member_id: memberId,
       p_display_name: input.displayName ?? null,
@@ -321,6 +331,9 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     }
     const target = await this.getMemberById(memberId);
     if (!target) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Member not found.');
+    if (!canManageWorkspaceRole(actor, target.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+    }
     if (target.authUserId) {
       throw new AppError(409, 'CANNOT_DELETE_MEMBER', 'Linked user accounts cannot be deleted.');
     }
@@ -374,12 +387,12 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   private async enrichTasks(rawTasks: Task[]): Promise<TaskListItem[]> {
     const now = new Date();
     const [membersRes, projectsRes, milestonesRes, phasesRes, roleSlotsRes, roleAssignRes, supRolesRes, supRes, depRes, linkRes, pmRes, statusRes] = await Promise.all([
-      this.client.from('workspace_members').select('id, display_name, title'),
+      this.client.from('workspace_members').select('id, display_name, title, workspace_role'),
       this.client.from('projects').select('id, key, name'),
       this.client.from('milestones').select('id, title'),
       this.client.from('project_phases').select('id, title'),
       this.client.from('project_role_slots').select('id, name'),
-      this.client.from('project_role_assignments').select('role_slot_id'),
+      this.client.from('project_role_assignments').select('role_slot_id, member_id'),
       this.client.from('task_supporting_roles').select('task_id, role_slot_id'),
       this.client.from('task_supporters').select('task_id, member_id'),
       this.client.from('task_dependencies').select('task_id, depends_on_task_id'),
@@ -408,7 +421,9 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     const phaseMap = new Map((phasesRes.data ?? []).map((ph) => [String(ph.id), String(ph.title)]));
     const slotNameMap = new Map((roleSlotsRes.data ?? []).map((rs) => [String(rs.id), String(rs.name)]));
     const slotAssignCounts = new Map<string, number>();
+    const eligibleMemberIds = new Set((membersRes.data ?? []).filter(m => m.workspace_role !== 'viewer').map(m => String(m.id)));
     for (const ra of roleAssignRes.data ?? []) {
+      if (!eligibleMemberIds.has(String(ra.member_id))) continue;
       const sid = String(ra.role_slot_id);
       slotAssignCounts.set(sid, (slotAssignCounts.get(sid) ?? 0) + 1);
     }
@@ -484,7 +499,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
         milestoneTitle: t.milestoneId ? (milestoneMap.get(t.milestoneId) ?? null) : null,
         phaseTitle: t.phaseId ? (phaseMap.get(t.phaseId) ?? null) : null,
         responsibleRoleName: t.responsibleRoleId ? (slotNameMap.get(t.responsibleRoleId) ?? null) : null,
-        responsibleRoleVacant: t.responsibleRoleId ? (slotAssignCounts.get(t.responsibleRoleId) ?? 0) === 0 : false,
+        responsibleRoleVacant: t.responsibleRoleId ? (isObserverRoleSlot({ name: slotNameMap.get(t.responsibleRoleId) ?? '' }) || (slotAssignCounts.get(t.responsibleRoleId) ?? 0) === 0) : false,
         supportingRoles: supRolesByTask.get(t.id) ?? [],
         primaryOwner: t.primaryOwnerId ? (memberMap.get(t.primaryOwnerId) ?? null) : null,
         primaryOwnerProjectRole: t.primaryOwnerId ? (pmMap.get(`${t.projectId}:${t.primaryOwnerId}`) ?? null) : null,
@@ -542,7 +557,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
           blockedCount: ph.blockedCount,
         }));
       const vacantRoles = roleSlots
-        .filter((s) => s.assignees.length === 0)
+        .filter(isDeliveryRoleVacant)
         .map((s) => ({ id: s.id, name: s.name, openTaskCount: s.openTaskCount }));
       const unownedTaskCount = pTasks.filter((t) => t.status !== 'done' && !t.primaryOwnerId).length;
       const readiness = buildProjectReadiness(p, phases, roleSlots, pTasks);
@@ -857,6 +872,12 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       ),
       pendingExtensionDecisions,
       myPendingExtensionTaskIds,
+      dependencyContext: enriched.filter((t) =>
+        t.workspaceId === actor.workspaceId && projectMap.has(t.projectId) && t.status !== 'done'),
+      recentCompletedTasks: enriched.filter((t) =>
+        t.workspaceId === actor.workspaceId && projectMap.has(t.projectId) && t.status === 'done' &&
+        (t.primaryOwnerId === actor.id || supSet.has(t.id) || t.reviewerId === actor.id || t.qaOwnerId === actor.id))
+        .sort((a, b) => (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt)).slice(0, 10),
       recentCheckins: (checkinsRes.data ?? []).map((c) => {
         const task = taskMap.get(String(c.task_id));
         return {
@@ -1048,6 +1069,9 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       .maybeSingle();
     this.throwOnError(existingRes.error);
     const prevRole = existingRes.data ? String(existingRes.data.project_role) : null;
+    const targetMember = await this.getMemberById(memberId);
+    if (!targetMember) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Member not found.');
+    if (targetMember.workspaceRole === 'viewer' && projectRole !== 'stakeholder') throw new AppError(400, 'INVALID_ASSIGNEE', 'Read-only viewers must be Stakeholders.');
 
     const { error } = await this.client
       .from('project_members')
@@ -1250,6 +1274,11 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   ): Promise<ProjectRoleSlot> {
     const role = await this.getProjectRole(projectId, actor.id);
     if (!canManageProject(actor, role)) throw new AppError(403, 'FORBIDDEN', 'Forbidden.');
+    const slot = (await this.listProjectRoleSlots(projectId)).find((s) => s.id === slotId);
+    if (!slot) throw new AppError(404, 'ROLE_SLOT_NOT_FOUND', 'Role slot not found.');
+    const member = await this.getMemberById(memberId);
+    if (!member) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Member not found.');
+    if (!canAssignRoleSlotMember(slot, member.workspaceRole)) throw new AppError(400, 'INVALID_ASSIGNEE', 'Read-only viewers can only be assigned to Stakeholder or Observer roles.');
     const { error } = await this.client.rpc('cadence_assign_member_to_role_slot', {
       p_project_id: projectId,
       p_slot_id: slotId,
@@ -1554,12 +1583,13 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     const [base] = await this.enrichTasks([raw]);
     if (!base) return null;
 
-    const [depsRes, revDepsRes, linksRes, checkinsRes, actRes, members, projectsRes] = await Promise.all([
+    const [depsRes, revDepsRes, linksRes, checkinsRes, actRes, workflowRes, members, projectsRes] = await Promise.all([
       this.client.from('task_dependencies').select('depends_on_task_id').eq('task_id', taskId),
       this.client.from('task_dependencies').select('task_id').eq('depends_on_task_id', taskId),
       this.client.from('task_links').select('*').eq('task_id', taskId).order('created_at', { ascending: false }),
       this.client.from('task_checkins').select('*').eq('task_id', taskId).order('created_at', { ascending: false }),
       this.client.from('activity_events').select('*').eq('task_id', taskId).order('created_at', { ascending: false }).limit(40),
+      this.client.from('activity_events').select('*').eq('task_id', taskId).in('action', ['status_changed', 'review_approved', 'review_changes_requested', 'qa_passed', 'qa_rejected']).order('created_at', { ascending: false }).limit(50),
       this.listMembers(),
       this.client.from('projects').select('id, name, key'),
     ]);
@@ -1568,6 +1598,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
     this.throwOnError(linksRes.error);
     this.throwOnError(checkinsRes.error);
     this.throwOnError(actRes.error);
+    this.throwOnError(workflowRes.error);
     this.throwOnError(projectsRes.error);
     const memberMap = new Map(members.map((m) => [m.id, m]));
     const projectMap = new Map((projectsRes.data ?? []).map((p) => [String(p.id), { name: String(p.name), key: String(p.key) }]));
@@ -1667,6 +1698,20 @@ export class SupabaseCadenceRepository implements CadenceRepository {
         createdAt: String(c.created_at),
       })),
       activity: (actRes.data ?? []).map((a) => ({
+        id: String(a.id),
+        workspaceId: String(a.workspace_id),
+        projectId: a.project_id ? String(a.project_id) : null,
+        taskId,
+        projectKey: projectMap.get(raw.projectId)?.key ?? null,
+        taskKey: raw.key,
+        actorMemberId: String(a.actor_member_id),
+        actorName: memberMap.get(String(a.actor_member_id))?.displayName ?? 'Member',
+        action: String(a.action) as ActivityEvent['action'],
+        summary: String(a.summary),
+        metadata: (a.metadata as Record<string, string | number | boolean | null>) ?? {},
+        createdAt: String(a.created_at),
+      })),
+      workflowActivity: (workflowRes.data ?? []).map((a) => ({
         id: String(a.id),
         workspaceId: String(a.workspace_id),
         projectId: a.project_id ? String(a.project_id) : null,
@@ -1821,6 +1866,9 @@ export class SupabaseCadenceRepository implements CadenceRepository {
   public async updateTask(taskId: string, input: UpdateTaskInput, actor: WorkspaceMember): Promise<TaskDetail> {
     const existing = await this.getTaskById(taskId);
     if (!existing) throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found.');
+    if (input.expectedUpdatedAt !== undefined && existing.updatedAt !== input.expectedUpdatedAt) {
+      throw new AppError(409, 'STALE_ASSIGNMENT', 'Task changed after the preview. Refresh and try again.');
+    }
     const role = await this.getProjectRole(existing.projectId, actor.id);
     if (!canMutateProjectTasks(actor, role !== null)) throw new AppError(403, 'FORBIDDEN', 'Forbidden.');
 
@@ -1858,7 +1906,7 @@ export class SupabaseCadenceRepository implements CadenceRepository {
       throw new AppError(approvalCheck.status, approvalCheck.code, approvalCheck.message);
     }
 
-    const { error } = await this.client
+    let updateQuery = this.client
       .from('tasks')
       .update({
         ...(input.milestoneId !== undefined ? { milestone_id: input.milestoneId } : {}),
@@ -1877,7 +1925,17 @@ export class SupabaseCadenceRepository implements CadenceRepository {
         updated_at: new Date().toISOString(),
       })
       .eq('id', taskId);
+    if (input.expectedUpdatedAt !== undefined) {
+      updateQuery = updateQuery.eq('updated_at', input.expectedUpdatedAt);
+      if (input.primaryOwnerId !== undefined) updateQuery = updateQuery.is('primary_owner_id', null);
+      if (input.reviewerId !== undefined) updateQuery = updateQuery.is('reviewer_id', null);
+      if (input.qaOwnerId !== undefined) updateQuery = updateQuery.is('qa_owner_id', null);
+    }
+    const { data: updatedRows, error } = await updateQuery.select('id');
     this.throwOnError(error, 400);
+    if (!updatedRows?.length) {
+      throw new AppError(409, 'STALE_ASSIGNMENT', 'Task changed after the preview. Refresh and try again.');
+    }
     if (input.supporterIds !== undefined) {
       const { error: delSupErr } = await this.client.from('task_supporters').delete().eq('task_id', taskId);
       this.throwOnError(delSupErr, 400);
@@ -2189,12 +2247,27 @@ export class SupabaseCadenceRepository implements CadenceRepository {
 
   public async createInvitation(input: CreateInvitationInput, actor: WorkspaceMember): Promise<WorkspaceInvitation> {
     if (!canManageInvitations(actor)) throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can issue invitations.');
+    if (!canManageWorkspaceRole(actor, input.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can grant Admin or Lead access.');
+    }
     const workspace = await this.getWorkspace();
+    const email = input.email.trim().toLowerCase();
+    const profile = await this.client.from('workspace_members').select('workspace_role, auth_user_id')
+      .eq('workspace_id', workspace.id).eq('email', email).maybeSingle();
+    this.throwOnError(profile.error, 400);
+    if (profile.data) {
+      if (!canManageWorkspaceRole(actor, String(profile.data.workspace_role) as WorkspaceRole)) {
+        throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+      }
+      if (profile.data.auth_user_id) {
+        throw new AppError(409, 'ALREADY_MEMBER', 'This email is already linked to a workspace account.');
+      }
+    }
     const { data, error } = await this.client
       .from('workspace_invitations')
       .insert({
         workspace_id: workspace.id,
-        email: input.email.toLowerCase(),
+        email,
         workspace_role: input.workspaceRole,
         status: 'pending',
         invited_by_member_id: actor.id,
@@ -2220,10 +2293,20 @@ export class SupabaseCadenceRepository implements CadenceRepository {
 
   public async revokeInvitation(invitationId: string, actor: WorkspaceMember): Promise<WorkspaceInvitation> {
     if (!canManageInvitations(actor)) throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can revoke invitations.');
+    const target = await this.client.from('workspace_invitations').select('workspace_role, status').eq('id', invitationId).maybeSingle();
+    this.throwOnError(target.error, 400);
+    if (!target.data) throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found.');
+    if (!canManageWorkspaceRole(actor, String(target.data.workspace_role) as WorkspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can revoke Admin or Lead invitations.');
+    }
+    if (target.data.status !== 'pending') {
+      throw new AppError(409, 'INVITATION_NOT_PENDING', 'Only pending invitations can be revoked.');
+    }
     const { data, error } = await this.client
       .from('workspace_invitations')
       .update({ status: 'revoked', updated_at: new Date().toISOString() })
       .eq('id', invitationId)
+      .eq('status', 'pending')
       .select('*')
       .single();
     this.throwOnError(error, 400);

@@ -19,12 +19,19 @@ export async function GET() {
       return ok(payload);
     }
 
-    const [workspace, projectRoles, members] = await Promise.all([
+    const [workspace, projectRoles, members, slotMap] = await Promise.all([
       ctx.actor ? ctx.repo.getWorkspace().catch(() => null) : Promise.resolve(null),
       ctx.actor ? ctx.repo.getProjectRolesForMember(ctx.actor.id) : Promise.resolve({}),
       ctx.mode === 'demo' ? ctx.repo.listMembers() : Promise.resolve([]),
+      ctx.actor ? ctx.repo.listRoleSlotAssignmentsByMember() : Promise.resolve({} as Record<string, {projectId:string;slotName:string}[]>),
     ]);
 
+    const projectRoleNames: Record<string, string[]> = {};
+    for (const slot of (ctx.actor ? slotMap[ctx.actor.id] ?? [] : [])) {
+      const roles = projectRoleNames[slot.projectId] ?? [];
+      if (!roles.includes(slot.slotName)) roles.push(slot.slotName);
+      projectRoleNames[slot.projectId] = roles;
+    }
     const payload: SessionPayload = {
       mode: ctx.mode,
       authEmail: ctx.authEmail ?? null,
@@ -42,6 +49,7 @@ export async function GET() {
             }))
           : [],
       projectRoles,
+      projectRoleNames,
       setupMessage: ctx.setupMessage,
     };
 

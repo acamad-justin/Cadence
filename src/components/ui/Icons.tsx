@@ -143,3 +143,21 @@ export function MoreDotsIcon({ className = 'w-4 h-4' }: IconProps) {
     </svg>
   );
 }
+
+export function SidebarToggleIcon({ collapsed, className = 'size-5' }: IconProps & { collapsed: boolean }) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M7.5 3.5v13" stroke="currentColor" strokeWidth="1.5" />
+      <path d={collapsed ? 'M11 7.5 13.5 10 11 12.5' : 'M13.5 7.5 11 10 13.5 12.5'} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function SignInIcon({ className = 'size-4' }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path d="M11 3h5v14h-5M3 10h10M9.5 6.5 13 10l-3.5 3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}

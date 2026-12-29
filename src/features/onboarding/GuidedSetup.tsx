@@ -84,7 +84,7 @@ export function GuidedSetup({ data, onSkip, onProjectCreated }: GuidedSetupProps
           </Link>
           {canCreateProject ? (
             <Link href="/settings?tab=access" className="text-xs underline" style={{ color: 'var(--ink-secondary)' }}>
-              Send invitations
+              Manage invitations
             </Link>
           ) : null}
         </div>
@@ -199,7 +199,7 @@ export function GuidedSetup({ data, onSkip, onProjectCreated }: GuidedSetupProps
             <span className="font-medium" style={{ color: 'var(--ink-primary)' }}>
               Setup progress
             </span>
-            <span className="font-mono-tabular" style={{ color: 'var(--ink-secondary)' }}>
+            <span className="tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
               {completedCount} of {steps.length} complete
             </span>
           </div>
@@ -217,7 +217,7 @@ export function GuidedSetup({ data, onSkip, onProjectCreated }: GuidedSetupProps
           <li key={step.number} className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3.5 min-w-0">
               <span
-                className="w-7 h-7 rounded flex items-center justify-center shrink-0 text-xs font-mono-tabular font-semibold mt-0.5"
+                className="w-7 h-7 rounded flex items-center justify-center shrink-0 text-xs tabular-nums font-semibold mt-0.5"
                 style={{
                   backgroundColor: step.done ? 'var(--status-ok-bg)' : 'var(--bg-subtle)',
                   color: step.done ? 'var(--status-ok-text)' : 'var(--ink-secondary)',
@@ -296,7 +296,7 @@ export function GuidedSetup({ data, onSkip, onProjectCreated }: GuidedSetupProps
                 placeholder="APP"
                 value={key}
                 onChange={(e) => setKey(e.target.value.toUpperCase())}
-                className="cadence-input w-full font-mono-tabular uppercase"
+                className="cadence-input w-full tabular-nums uppercase"
               />
             </div>
             <div className="sm:col-span-2">

@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { useDialogFocus } from './useDialogFocus';
 import { CloseIcon } from './Icons';
 
 interface ModalDialogProps {
@@ -20,14 +21,7 @@ export function ModalDialog({
   maxWidthClass = 'max-w-xl',
   children,
 }: ModalDialogProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
 
@@ -35,6 +29,8 @@ export function ModalDialog({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(17, 20, 23, 0.56)' }}
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -56,7 +52,7 @@ export function ModalDialog({
           style={{ borderBottom: '1px solid var(--border-default)' }}
         >
           <div>
-            <h2 className="text-base font-semibold" style={{ color: 'var(--ink-primary)' }}>
+            <h2 tabIndex={-1} data-dialog-initial-focus className="text-base font-semibold" style={{ color: 'var(--ink-primary)' }}>
               {title}
             </h2>
             {description ? (

@@ -13,6 +13,7 @@ import {
   canCreateProject,
   canDeleteTask,
   canManageInvitations,
+  canManageWorkspaceRole,
   canManageProject,
   canMutateProjectTasks,
   canQaTask,
@@ -65,6 +66,7 @@ import {
   type WorkspaceMember,
   type WorkspaceRole,
 } from '@/domain/types';
+import { canAssignRoleSlotMember, isObserverRoleSlot, isDeliveryRoleVacant } from '@/domain/role-staffing';
 import { canDecideExtension, canRequestExtension, mapTaskExtension, type TaskExtensionState, type CreateExtensionInput, type DecideExtensionInput, validExtensionDate } from '@/domain/extensions';
 import { getTransitionOptionsForActor, validateTaskTransition, wouldCreateDependencyCycle } from '@/domain/workflow';
 import { detectEvidenceKind } from '@/integrations/registry';
@@ -174,7 +176,7 @@ CREATE TABLE IF NOT EXISTS projects (
   lifecycle_stage TEXT NOT NULL DEFAULT 'planning' CHECK (lifecycle_stage IN ('planning','ready_to_launch','active','completed')),
   setup_step TEXT NOT NULL DEFAULT 'details' CHECK (setup_step IN ('details','responsibilities','phases','tasks','readiness','launch')),
   setup_completed_at TEXT,
-  require_review_evidence INTEGER NOT NULL DEFAULT 0,
+  require_review_evidence INTEGER NOT NULL DEFAULT 1,
   is_demo INTEGER NOT NULL DEFAULT 0,
   is_sample_seed INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
@@ -915,10 +917,12 @@ export class SqliteCadenceRepository implements CadenceRepository {
         this.seedDefaultRoleSlotsSync(pid, wsId, isSample, now);
 
         const pms = this.db
-          .prepare('SELECT member_id, project_role, is_sample_seed, created_at FROM project_members WHERE project_id = ?')
+          .prepare('SELECT pm.member_id, pm.project_role, pm.is_sample_seed, pm.created_at, wm.workspace_role FROM project_members pm JOIN workspace_members wm ON wm.id = pm.member_id WHERE pm.project_id = ?')
           .all(pid);
         for (const pm of pms) {
           const roleSlug = str(pm.project_role);
+          // Preserve previously persisted assignments, but do not recreate delivery slots for viewers on startup.
+          if (str(pm.workspace_role) === 'viewer' && roleSlug !== 'stakeholder') continue;
           const roleLabel =
             roleSlug === 'developer'
               ? 'Developer'
@@ -948,6 +952,8 @@ export class SqliteCadenceRepository implements CadenceRepository {
               .get(pid, roleSlug);
           }
           if (slot) {
+            const slotName = str(this.db.prepare('SELECT name FROM project_role_slots WHERE id = ?').get(str(slot.id))?.name);
+            if (!canAssignRoleSlotMember({ name: slotName }, str(pm.workspace_role) as WorkspaceRole)) continue;
             this.db
               .prepare(`
                 INSERT OR IGNORE INTO project_role_assignments (role_slot_id, project_id, member_id, is_sample_seed, created_at)
@@ -1354,6 +1360,8 @@ export class SqliteCadenceRepository implements CadenceRepository {
       `);
       for (const pm of seed.projectMembers) {
         if (this.exists('projects', pm.projectId) && this.exists('workspace_members', pm.memberId)) {
+          const currentRole = str(this.db.prepare('SELECT workspace_role FROM workspace_members WHERE id = ?').get(pm.memberId)?.workspace_role);
+          if (currentRole === 'viewer' && pm.projectRole !== 'stakeholder') continue;
           inserted.projectMembers += this.getChangeCount(
             insPM.run(pm.projectId, pm.memberId, pm.projectRole, pm.createdAt)
           );
@@ -1535,6 +1543,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
               .get(p.id, pm.projectRole);
           }
           if (slot) {
+            const roleName = str(this.db.prepare('SELECT name FROM project_role_slots WHERE id = ?').get(str(slot.id))?.name);
+            const currentRole = str(this.db.prepare('SELECT workspace_role FROM workspace_members WHERE id = ?').get(pm.memberId)?.workspace_role) as WorkspaceRole;
+            if (!canAssignRoleSlotMember({ name: roleName }, currentRole)) continue;
             this.db
               .prepare(`
                 INSERT OR IGNORE INTO project_role_assignments (role_slot_id, project_id, member_id, is_sample_seed, created_at)
@@ -1712,7 +1723,8 @@ export class SqliteCadenceRepository implements CadenceRepository {
         SELECT RAISE(ABORT, 'New projects must start in Planning.');
       END;
 
-      CREATE TRIGGER IF NOT EXISTS projects_launch_update_integrity
+      DROP TRIGGER IF EXISTS projects_launch_update_integrity;
+      CREATE TRIGGER projects_launch_update_integrity
       BEFORE UPDATE OF lifecycle_stage, setup_completed_at, status ON projects
       WHEN OLD.lifecycle_stage IN ('planning', 'ready_to_launch')
         AND (NEW.lifecycle_stage <> 'planning' OR NEW.setup_completed_at IS NOT NULL OR NEW.status = 'completed')
@@ -1730,11 +1742,11 @@ export class SqliteCadenceRepository implements CadenceRepository {
         SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM tasks WHERE project_id = NEW.id)
           THEN RAISE(ABORT, 'Plan at least one task before launching.') END;
         SELECT CASE WHEN NOT EXISTS (
-          SELECT 1 FROM project_role_assignments a JOIN project_role_slots s ON s.id = a.role_slot_id
-          WHERE a.project_id = NEW.id AND s.project_id = NEW.id
+          SELECT 1 FROM project_role_assignments a JOIN project_role_slots s ON s.id = a.role_slot_id JOIN workspace_members m ON m.id = a.member_id
+          WHERE a.project_id = NEW.id AND s.project_id = NEW.id AND m.workspace_role <> 'viewer' AND lower(trim(s.name)) NOT IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer')
         ) OR EXISTS (
           SELECT 1 FROM tasks t WHERE t.project_id = NEW.id AND t.status <> 'done' AND t.responsible_role_id IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM project_role_assignments a WHERE a.project_id = NEW.id AND a.role_slot_id = t.responsible_role_id)
+          AND NOT EXISTS (SELECT 1 FROM project_role_assignments a JOIN project_role_slots s ON s.id = a.role_slot_id JOIN workspace_members m ON m.id = a.member_id WHERE a.project_id = NEW.id AND a.role_slot_id = t.responsible_role_id AND m.workspace_role <> 'viewer' AND lower(trim(s.name)) NOT IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer'))
         ) THEN RAISE(ABORT, 'Staff project roles before launching.') END;
         SELECT CASE WHEN EXISTS (
           SELECT 1 FROM tasks WHERE project_id = NEW.id AND status <> 'done' AND primary_owner_id IS NULL
@@ -1744,6 +1756,37 @@ export class SqliteCadenceRepository implements CadenceRepository {
           AND (reviewer_id IS NULL OR qa_owner_id IS NULL OR reviewer_id = qa_owner_id
             OR primary_owner_id = reviewer_id OR primary_owner_id = qa_owner_id)
         ) THEN RAISE(ABORT, 'Assign independent Review and QA owners before launching.') END;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS project_role_assignments_eligible_insert
+      BEFORE INSERT ON project_role_assignments
+      WHEN EXISTS (SELECT 1 FROM workspace_members m JOIN project_role_slots s ON s.id = NEW.role_slot_id WHERE m.id = NEW.member_id AND m.workspace_role = 'viewer' AND lower(trim(s.name)) NOT IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer'))
+      BEGIN
+        SELECT RAISE(ABORT, 'Read-only viewers can only be assigned to Stakeholder or Observer roles.');
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_role_assignments_eligible_update
+      BEFORE UPDATE OF member_id, role_slot_id, project_id ON project_role_assignments
+      WHEN (NEW.member_id <> OLD.member_id OR NEW.role_slot_id <> OLD.role_slot_id OR NEW.project_id <> OLD.project_id) AND EXISTS (SELECT 1 FROM workspace_members m JOIN project_role_slots s ON s.id = NEW.role_slot_id WHERE m.id = NEW.member_id AND m.workspace_role = 'viewer' AND lower(trim(s.name)) NOT IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer'))
+      BEGIN
+        SELECT RAISE(ABORT, 'Read-only viewers can only be assigned to Stakeholder or Observer roles.');
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_members_eligible_insert
+      BEFORE INSERT ON project_members
+      WHEN NEW.project_role <> 'stakeholder' AND EXISTS (SELECT 1 FROM workspace_members m WHERE m.id = NEW.member_id AND m.workspace_role = 'viewer')
+      BEGIN
+        SELECT RAISE(ABORT, 'Read-only viewers must be Stakeholders.');
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_members_eligible_update
+      BEFORE UPDATE OF member_id, project_role, project_id ON project_members
+      WHEN (NEW.member_id <> OLD.member_id OR NEW.project_role <> OLD.project_role OR NEW.project_id <> OLD.project_id) AND NEW.project_role <> 'stakeholder' AND EXISTS (SELECT 1 FROM workspace_members m WHERE m.id = NEW.member_id AND m.workspace_role = 'viewer')
+      BEGIN
+        SELECT RAISE(ABORT, 'Read-only viewers must be Stakeholders.');
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_role_slots_eligible_rename
+      BEFORE UPDATE OF name ON project_role_slots
+      WHEN lower(trim(OLD.name)) IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer') AND lower(trim(NEW.name)) NOT IN ('stakeholder','observer','read-only observer','read only observer','readonly observer','read_only_observer','readonly_observer') AND EXISTS (SELECT 1 FROM project_role_assignments a JOIN workspace_members m ON m.id = a.member_id WHERE a.role_slot_id = NEW.id AND m.workspace_role = 'viewer')
+      BEGIN
+        SELECT RAISE(ABORT, 'Remove read-only viewers before renaming this observer role to a delivery role.');
       END;
 
       CREATE TRIGGER IF NOT EXISTS projects_launched_lifecycle_integrity
@@ -1842,7 +1885,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const slotNameById = new Map(slotRows.map((r) => [str(r.id), str(r.name)] as const));
     const slotAssignedCount = new Map(
       this.db
-        .prepare('SELECT role_slot_id, COUNT(*) AS cnt FROM project_role_assignments GROUP BY role_slot_id')
+        .prepare("SELECT a.role_slot_id, COUNT(*) AS cnt FROM project_role_assignments a JOIN workspace_members m ON m.id = a.member_id WHERE m.workspace_role <> 'viewer' GROUP BY a.role_slot_id")
         .all()
         .map((r) => [str(r.role_slot_id), num(r.cnt)] as const)
     );
@@ -1905,7 +1948,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
         milestoneTitle: milestone?.title ?? null,
         phaseTitle: t.phaseId ? (phaseTitleById.get(t.phaseId) ?? null) : null,
         responsibleRoleName: t.responsibleRoleId ? (slotNameById.get(t.responsibleRoleId) ?? null) : null,
-        responsibleRoleVacant: t.responsibleRoleId ? (slotAssignedCount.get(t.responsibleRoleId) ?? 0) === 0 : false,
+        responsibleRoleVacant: t.responsibleRoleId ? (isObserverRoleSlot({ name: slotNameById.get(t.responsibleRoleId) ?? '' }) || (slotAssignedCount.get(t.responsibleRoleId) ?? 0) === 0) : false,
         supportingRoles: supRolesByTask.get(t.id) ?? [],
         primaryOwner: pickMember(t.primaryOwnerId),
         primaryOwnerProjectRole: primaryRole,
@@ -2021,6 +2064,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
     if (!canManageInvitations(actor)) {
       throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can add workspace members.');
     }
+    if (!canManageWorkspaceRole(actor, input.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can grant Admin or Lead access.');
+    }
 
     const workspace = this.requireWorkspaceSync();
     const email = input.email.trim().toLowerCase();
@@ -2085,6 +2131,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const nextName = input.displayName?.trim() || target.displayName;
     const nextTitle = input.title !== undefined ? input.title.trim() : target.title;
     const nextRole = input.workspaceRole ?? target.workspaceRole;
+    if (!canManageWorkspaceRole(actor, target.workspaceRole) || !canManageWorkspaceRole(actor, nextRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+    }
     const now = new Date().toISOString();
 
     this.runInTransaction(() => {
@@ -2109,6 +2158,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const row = this.db.prepare('SELECT * FROM workspace_members WHERE id = ?').get(memberId);
     if (!row) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Member not found.');
     const target = mapMember(row);
+    if (!canManageWorkspaceRole(actor, target.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+    }
     if (target.authUserId || memberId === DEMO_IDS.leadDev || memberId === actor.id) {
       throw new AppError(409, 'CANNOT_DELETE_MEMBER', 'This account cannot be removed.');
     }
@@ -2184,7 +2236,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
           blockedCount: ph.blockedCount,
         }));
       const vacantRoles = roleSlots
-        .filter((s) => s.assignees.length === 0)
+        .filter(isDeliveryRoleVacant)
         .map((s) => ({ id: s.id, name: s.name, openTaskCount: s.openTaskCount }));
       const unownedTaskCount = pTasks.filter((t) => t.status !== 'done' && !t.primaryOwnerId).length;
       const readiness = buildProjectReadiness(project, phases, roleSlots, pTasks);
@@ -2500,6 +2552,12 @@ export class SqliteCadenceRepository implements CadenceRepository {
       upcomingDeadlines,
       pendingExtensionDecisions,
       myPendingExtensionTaskIds,
+      dependencyContext: enriched.filter((t) =>
+        t.workspaceId === actor.workspaceId && projectsById.has(t.projectId) && t.status !== 'done'),
+      recentCompletedTasks: enriched.filter((t) =>
+        t.workspaceId === actor.workspaceId && projectsById.has(t.projectId) && t.status === 'done' &&
+        (t.primaryOwnerId === actor.id || supportingSet.has(t.id) || t.reviewerId === actor.id || t.qaOwnerId === actor.id))
+        .sort((a, b) => (b.completedAt ?? b.updatedAt).localeCompare(a.completedAt ?? a.updatedAt)).slice(0, 10),
       recentCheckins,
     };
   }
@@ -2613,7 +2671,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
             lifecycle_stage, setup_step, setup_completed_at, require_review_evidence,
             is_demo, created_at, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, 'active', ?, 'planning', 'details', NULL, 0, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, 'active', ?, 'planning', 'details', NULL, 1, ?, ?, ?)
         `)
         .run(
           id,
@@ -2772,6 +2830,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const memberRow = this.db.prepare('SELECT * FROM workspace_members WHERE id = ?').get(memberId);
     if (!memberRow) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Workspace member not found.');
     const member = mapMember(memberRow);
+    if (member.workspaceRole === 'viewer' && projectRole !== 'stakeholder') throw new AppError(400, 'INVALID_ASSIGNEE', 'Read-only viewers must be Stakeholders.');
 
     const existing = this.db
       .prepare('SELECT project_role FROM project_members WHERE project_id = ? AND member_id = ?')
@@ -3014,6 +3073,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
     if (!slotRow) throw new AppError(404, 'ROLE_SLOT_NOT_FOUND', 'Project role slot not found.');
 
     const nextName = input.name?.trim() || str(slotRow.name);
+    if (isObserverRoleSlot({ name: str(slotRow.name) }) && !isObserverRoleSlot({ name: nextName }) && this.listProjectRoleSlotsSync(projectId).find((s) => s.id === slotId)?.assignees.some((m) => m.workspaceRole === 'viewer')) {
+      throw new AppError(409, 'ROLE_SLOT_IN_USE', 'Remove read-only viewers before renaming this observer role to a delivery role.');
+    }
     const nextDesc = input.description !== undefined ? input.description.trim() : str(slotRow.description);
     const nextOrder = input.displayOrder !== undefined ? input.displayOrder : num(slotRow.display_order);
     const now = new Date().toISOString();
@@ -3097,6 +3159,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
       .get(memberId, project.workspaceId);
     if (!memberRow) throw new AppError(404, 'MEMBER_NOT_FOUND', 'Workspace member not found in this workspace.');
     const member = mapMember(memberRow);
+    if (!canAssignRoleSlotMember({ name: str(slotRow.name) }, member.workspaceRole)) {
+      throw new AppError(400, 'INVALID_ASSIGNEE', 'Read-only viewers can only be assigned to Stakeholder or Observer roles.');
+    }
     const now = new Date().toISOString();
 
     this.runInTransaction(() => {
@@ -3847,6 +3912,20 @@ export class SqliteCadenceRepository implements CadenceRepository {
         .all(taskId)
     );
 
+    const workflowActivity = this.mapActivityRows(
+      this.db.prepare(`
+        SELECT a.*, wm.display_name AS actor_name, p.key AS project_key, t.key AS task_key
+        FROM activity_events a
+        JOIN workspace_members wm ON wm.id = a.actor_member_id
+        LEFT JOIN projects p ON p.id = a.project_id
+        LEFT JOIN tasks t ON t.id = a.task_id
+        WHERE a.task_id = ?
+          AND a.action IN ('status_changed', 'review_approved', 'review_changes_requested', 'qa_passed', 'qa_rejected')
+        ORDER BY a.created_at DESC, a.rowid DESC
+        LIMIT 50
+      `).all(taskId)
+    );
+
     const projectRole = this.getProjectRoleSync(raw.projectId, actor.id);
     const isProjectMember = projectRole !== null;
     const unresolvedDeps = dependencies.filter((d) => d.status !== 'done');
@@ -3887,6 +3966,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
       links,
       checkins,
       activity,
+      workflowActivity,
       projectRequireReviewEvidence,
       projectMembers,
       allowedTransitions: getTransitionOptionsForActor(
@@ -4103,6 +4183,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
 
   public async updateTask(taskId: string, input: UpdateTaskInput, actor: WorkspaceMember): Promise<TaskDetail> {
     const existing = this.requireTaskSync(taskId);
+    if (input.expectedUpdatedAt !== undefined && existing.updatedAt !== input.expectedUpdatedAt) {
+      throw new AppError(409, 'STALE_ASSIGNMENT', 'Task changed after the preview. Refresh and try again.');
+    }
     const projectRole = this.getProjectRoleSync(existing.projectId, actor.id);
     if (!canMutateProjectTasks(actor, projectRole !== null)) {
       throw new AppError(403, 'FORBIDDEN', 'You do not have permission to edit tasks in this project.');
@@ -4179,14 +4262,17 @@ export class SqliteCadenceRepository implements CadenceRepository {
 
     const now = new Date().toISOString();
     this.runInTransaction(() => {
-      this.db
+      const result = this.db
         .prepare(`
           UPDATE tasks
           SET milestone_id = ?, phase_id = ?, responsible_role_id = ?,
               title = ?, description = ?, acceptance_criteria = ?,
               priority = ?, primary_owner_id = ?, reviewer_id = ?, qa_owner_id = ?,
               estimated_hours = ?, estimate_unit = ?, due_date = ?, updated_at = ?
-          WHERE id = ?
+          WHERE id = ? AND (? IS NULL OR updated_at = ?)
+            AND (? = 0 OR primary_owner_id IS NULL)
+            AND (? = 0 OR reviewer_id IS NULL)
+            AND (? = 0 OR qa_owner_id IS NULL)
         `)
         .run(
           input.milestoneId !== undefined ? input.milestoneId : existing.milestoneId,
@@ -4203,8 +4289,16 @@ export class SqliteCadenceRepository implements CadenceRepository {
           input.estimateUnit ?? existing.estimateUnit,
           input.dueDate !== undefined ? input.dueDate : existing.dueDate,
           now,
-          taskId
+          taskId,
+          input.expectedUpdatedAt ?? null,
+          input.expectedUpdatedAt ?? null,
+          input.expectedUpdatedAt !== undefined && input.primaryOwnerId !== undefined ? 1 : 0,
+          input.expectedUpdatedAt !== undefined && input.reviewerId !== undefined ? 1 : 0,
+          input.expectedUpdatedAt !== undefined && input.qaOwnerId !== undefined ? 1 : 0
         );
+      if (Number((result as { changes: number | bigint }).changes) !== 1) {
+        throw new AppError(409, 'STALE_ASSIGNMENT', 'Task changed after the preview. Refresh and try again.');
+      }
 
       if (input.supportingRoleIds !== undefined) {
         this.db.prepare('DELETE FROM task_supporting_roles WHERE task_id = ?').run(taskId);
@@ -4264,7 +4358,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
         }
       }
 
-      const changedFields = Object.keys(input);
+      const changedFields = Object.keys(input).filter((field) => field !== 'expectedUpdatedAt');
       this.recordActivity({
         workspaceId: existing.workspaceId,
         projectId: existing.projectId,
@@ -4836,14 +4930,23 @@ export class SqliteCadenceRepository implements CadenceRepository {
       throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins or Leads can issue invitations.');
     }
 
+    if (!canManageWorkspaceRole(actor, input.workspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can grant Admin or Lead access.');
+    }
     const workspace = this.requireWorkspaceSync();
-    const email = input.email.toLowerCase();
+    const email = input.email.trim().toLowerCase();
 
     const existingMember = this.db
-      .prepare('SELECT id FROM workspace_members WHERE workspace_id = ? AND email = ?')
+      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND lower(trim(email)) = ?')
       .get(workspace.id, email);
     if (existingMember) {
-      throw new AppError(409, 'ALREADY_MEMBER', `${email} is already a member of this workspace.`);
+      const target = mapMember(existingMember);
+      if (!canManageWorkspaceRole(actor, target.workspaceRole)) {
+        throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can manage Admin or Lead profiles.');
+      }
+      if (target.authUserId) {
+        throw new AppError(409, 'ALREADY_MEMBER', 'This email is already linked to a workspace account.');
+      }
     }
 
     const existingInvite = this.db
@@ -4900,6 +5003,12 @@ export class SqliteCadenceRepository implements CadenceRepository {
       `)
       .get(invitationId);
     if (!row) throw new AppError(404, 'INVITATION_NOT_FOUND', 'Invitation not found.');
+    if (!canManageWorkspaceRole(actor, str(row.workspace_role) as WorkspaceRole)) {
+      throw new AppError(403, 'FORBIDDEN', 'Only workspace Admins can revoke Admin or Lead invitations.');
+    }
+    if (str(row.status) !== 'pending') {
+      throw new AppError(409, 'INVITATION_NOT_PENDING', 'Only pending invitations can be revoked.');
+    }
 
     const now = new Date().toISOString();
     this.runInTransaction(() => {

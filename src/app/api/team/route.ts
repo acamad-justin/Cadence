@@ -1,4 +1,5 @@
 import { canManageInvitations, canManageProject } from '@/domain/permissions';
+import { suggestNextAssignments } from '@/domain/team-suggestions';
 import type { MemberCapacitySummary, TaskListItem } from '@/domain/types';
 import { PLANNED_INTEGRATION_ADAPTERS } from '@/integrations/registry';
 import { requireAuthenticatedContext } from '@/lib/auth';
@@ -57,8 +58,12 @@ export async function GET() {
       }
     }
 
+    const manageableProjects = new Set(projects.filter(p => canManageProject(actor,p.actorProjectRole)).map(p=>p.id));
+    const nextAssignmentsByMember: Record<string, TaskListItem[]> = {};
+    for(const m of members) nextAssignmentsByMember[m.id] = suggestNextAssignments(m,capacityByMember[m.id],allTasks,slotAssignmentsByMember[m.id] ?? [],manageableProjects);
     return ok({
       workspace,
+      nextAssignmentsByMember,
       members,
       rolesByMember,
       projects: projects.map((p) => ({

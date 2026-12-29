@@ -122,9 +122,9 @@ describe('P0-P2 guided execution regressions', () => {
       admin
     );
     await repo.transitionTask(tRev.id, 'in_progress', '', dev);
-    await repo.transitionTask(tRev.id, 'review', 'Ready for review', dev);
+    await repo.transitionTask(tRev.id, 'review', 'Ready for review', dev, {evidenceLink:{label:'Synthetic review evidence',url:'https://example.invalid/review'}});
     await repo.transitionTask(tQa.id, 'in_progress', '', dev);
-    await repo.transitionTask(tQa.id, 'review', 'Ready for review', dev);
+    await repo.transitionTask(tQa.id, 'review', 'Ready for review', dev, {evidenceLink:{label:'Synthetic QA evidence',url:'https://example.invalid/qa'}});
     await repo.transitionTask(tQa.id, 'qa', '', rev);
 
     const dash = await repo.getExecutiveDashboard(rev);

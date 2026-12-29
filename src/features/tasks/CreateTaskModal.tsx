@@ -3,6 +3,8 @@
 import Link from 'next/link';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 
+import { soleEligibleRoleHolder } from '@/domain/bulk-assignment';
+import { isDeliveryRoleStaffed, isObserverRoleSlot } from '@/domain/role-staffing';
 import { canAssignApprovalGates, isEligibleProjectApprover } from '@/domain/permissions';
 import { toEstimatedHours } from '@/domain/phases';
 import { formatApprovalCandidateLabel } from '@/domain/task-coverage';
@@ -56,6 +58,8 @@ export function CreateTaskModal({
   const [phaseId, setPhaseId] = useState(defaultPhaseId ?? '');
   const [responsibleRoleId, setResponsibleRoleId] = useState('');
   const [primaryOwnerId, setPrimaryOwnerId] = useState('');
+  const [ownerManuallyChosen, setOwnerManuallyChosen] = useState(false);
+  const [statusManuallyChosen, setStatusManuallyChosen] = useState(false);
 
   // Optional progressive-disclosure fields
   const [moreOpen, setMoreOpen] = useState(false);
@@ -64,7 +68,7 @@ export function CreateTaskModal({
   const [supportingRoleIds, setSupportingRoleIds] = useState<string[]>([]);
   const [supporterIds, setSupporterIds] = useState<string[]>([]);
   const [priority, setPriority] = useState<TaskPriority>('medium');
-  const [status, setStatus] = useState<'backlog' | 'ready' | 'in_progress'>('ready');
+  const [status, setStatus] = useState<'backlog' | 'ready' | 'in_progress'>('backlog');
   const [estimateValue, setEstimateValue] = useState('');
   const [estimateUnit, setEstimateUnit] = useState<EstimateUnit>('hours');
   const [dueDate, setDueDate] = useState('');
@@ -134,6 +138,10 @@ export function CreateTaskModal({
               : ''
         );
         setResponsibleRoleId('');
+        setPrimaryOwnerId('');
+        setOwnerManuallyChosen(false);
+        setStatusManuallyChosen(false);
+        setStatus('backlog');
         setSupportingRoleIds([]);
         setSupporterIds([]);
         setDependsOnTaskIds([]);
@@ -163,7 +171,7 @@ export function CreateTaskModal({
   const selectedRoleSlot = roleSlots.find((s) => s.id === responsibleRoleId) ?? null;
 
   const ownerChoices = useMemo(() => {
-    const slotMemberIds = new Set(selectedRoleSlot?.assignees.map((a) => a.id) ?? []);
+    const slotMemberIds = new Set(selectedRoleSlot?.assignees.filter(a => a.workspaceRole !== 'viewer').map((a) => a.id) ?? []);
     const projectIds = new Set(projectMembers.map((pm) => pm.memberId));
     const sortByAvail = (a: WorkspaceMember, b: WorkspaceMember) => {
       const ca = capacityByMember[a.id]?.remainingCapacityHours ?? 0;
@@ -182,7 +190,7 @@ export function CreateTaskModal({
   const ownerIsCrossRole = Boolean(
     selectedRoleSlot &&
       primaryOwnerId &&
-      selectedRoleSlot.assignees.length > 0 &&
+      isDeliveryRoleStaffed(selectedRoleSlot) &&
       !selectedRoleSlot.assignees.some((a) => a.id === primaryOwnerId)
   );
 
@@ -216,10 +224,14 @@ export function CreateTaskModal({
     });
   }, [projectMembers, primaryOwnerId, reviewerId, supporterIds, canSelfAssignApprover, actor]);
 
-  const handleOwnerChange = (nextOwnerId: string) => {
+  const handleOwnerChange = (nextOwnerId: string, manual = true) => {
+    if (manual) setOwnerManuallyChosen(true);
     setPrimaryOwnerId(nextOwnerId);
+    if (!nextOwnerId) setStatus('backlog');
+    else if (!statusManuallyChosen) setStatus('ready');
+    if (nextOwnerId && supporterIds.includes(nextOwnerId)) setSupporterIds(prev => prev.filter(id => id !== nextOwnerId));
     const cleared: string[] = [];
-    if (nextOwnerId !== actor?.id && status === 'in_progress') {
+    if (nextOwnerId && nextOwnerId !== actor?.id && status === 'in_progress') {
       setStatus('ready');
       cleared.push('Initial stage (reset to Ready)');
     }
@@ -236,6 +248,15 @@ export function CreateTaskModal({
     );
   };
 
+  const handleRoleChange = (nextRoleId: string) => {
+    setResponsibleRoleId(nextRoleId);
+    setSupportingRoleIds(prev => prev.filter(id => id !== nextRoleId));
+    if (!ownerManuallyChosen) {
+      const slot = roleSlots.find(s => s.id === nextRoleId);
+      handleOwnerChange(soleEligibleRoleHolder(slot, [...supporterIds, reviewerId, qaOwnerId]), false);
+    }
+  };
+
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
 
   const moreSetCount =
@@ -250,7 +271,7 @@ export function CreateTaskModal({
     (qaOwnerId ? 1 : 0) +
     (linkUrl.trim() ? 1 : 0) +
     (priority !== 'medium' ? 1 : 0) +
-    (status !== 'ready' ? 1 : 0);
+    (status !== (primaryOwnerId ? 'ready' : 'backlog') ? 1 : 0);
 
   const resetForAnother = () => {
     setCreatedTask(null);
@@ -277,7 +298,7 @@ export function CreateTaskModal({
     try {
       const rawEst = estimateValue.trim() === '' ? null : Number(estimateValue);
       const estimatedHours = toEstimatedHours(rawEst, estimateUnit);
-      const effectiveStatus = status === 'in_progress' && primaryOwnerId !== actor?.id ? 'ready' : status;
+      const effectiveStatus = !primaryOwnerId ? 'backlog' : status === 'in_progress' && primaryOwnerId !== actor?.id ? 'ready' : status;
 
       const created = await apiRequest<TaskDetail>('/api/tasks', {
         method: 'POST',
@@ -354,7 +375,7 @@ export function CreateTaskModal({
             <CheckIcon className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="text-xs space-y-0.5">
               <p className="font-semibold">
-                Created <span className="font-mono-tabular">{createdTask.key}</span>
+                Created <span className="tabular-nums">{createdTask.key}</span>
               </p>
               <p>{createdTask.title}</p>
             </div>
@@ -404,7 +425,7 @@ export function CreateTaskModal({
             >
               <span>
                 <span style={{ color: 'var(--ink-secondary)' }}>Project:</span>{' '}
-                <strong className="font-mono-tabular" style={{ color: 'var(--accent-text)' }}>
+                <strong className="tabular-nums" style={{ color: 'var(--accent-text)' }}>
                   {selectedProject.key}
                 </strong>{' '}
                 <span style={{ color: 'var(--ink-primary)' }}>{selectedProject.name}</span>
@@ -476,13 +497,13 @@ export function CreateTaskModal({
               <select
                 id="ct-role-slot"
                 value={responsibleRoleId}
-                onChange={(e) => setResponsibleRoleId(e.target.value)}
+                onChange={(e) => handleRoleChange(e.target.value)}
                 className="cadence-input w-full text-xs"
               >
                 <option value="">Select role...</option>
                 {roleSlots.map((rs) => (
-                  <option key={rs.id} value={rs.id}>
-                    {rs.name}{rs.assignees.length === 0 ? ' (Vacant)' : ''}
+                  <option key={rs.id} value={rs.id} disabled={isObserverRoleSlot(rs)}>
+                    {rs.name}{isObserverRoleSlot(rs) ? ' (Observer)' : !isDeliveryRoleStaffed(rs) ? ' (Vacant)' : ''}
                   </option>
                 ))}
               </select>
@@ -514,6 +535,12 @@ export function CreateTaskModal({
             </div>
           </div>
 
+          {primaryOwnerId && !ownerManuallyChosen && selectedRoleSlot ? (
+            <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>Owner selected automatically from {selectedRoleSlot.name}. You can choose someone else.</p>
+          ) : null}
+          {!primaryOwnerId ? (
+            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Without an owner, this task starts in Backlog.</p>
+          ) : null}
           {ownerIsCrossRole ? (
             <p className="text-[11px]" style={{ color: 'var(--status-warn-text)' }}>
               Note: selected owner is not currently assigned to the {selectedRoleSlot?.name} role slot. Cross-role assignment is allowed if intentional.
@@ -526,7 +553,7 @@ export function CreateTaskModal({
             </p>
           ) : null}
 
-          {selectedRoleSlot && selectedRoleSlot.assignees.length === 0 && !primaryOwnerId ? (
+          {selectedRoleSlot && !isDeliveryRoleStaffed(selectedRoleSlot) && !primaryOwnerId ? (
             <p className="text-[11px]" style={{ color: 'var(--status-warn-text)' }}>
               {selectedRoleSlot.name} is currently vacant. This task will be marked &quot;Needs owner&quot; and cannot move to In Progress until assigned.
             </p>
@@ -593,11 +620,11 @@ export function CreateTaskModal({
                     <select
                       id="ct-status"
                       value={status}
-                      onChange={(e) => setStatus(e.target.value as 'backlog' | 'ready' | 'in_progress')}
+                      onChange={(e) => { setStatusManuallyChosen(true); setStatus(e.target.value as 'backlog' | 'ready' | 'in_progress'); }}
                       className="cadence-input w-full text-xs"
                     >
                       <option value="backlog">Backlog</option>
-                      <option value="ready">Ready</option>
+                      <option value="ready" disabled={!primaryOwnerId}>Ready (owner required)</option>
                       <option value="in_progress" disabled={!primaryOwnerId || primaryOwnerId !== actor?.id}>
                         In Progress{!primaryOwnerId || primaryOwnerId !== actor?.id ? ' (owner starts work)' : ''}
                       </option>

@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 
 import { formatEstimate } from '@/domain/phases';
+import { canActOnApproval, compareWorkTasks, isOverdueDate, rankDependencyAwareActions, recommendWorkAction, type WorkAction } from '@/domain/work-priority';
 import {
   AVAILABILITY_LABELS,
   type AvailabilityStatus,
@@ -15,13 +16,6 @@ import { useSession } from '@/components/shell/SessionProvider';
 import { BlockedBadge, LoadBandBadge, PriorityBadge, StatusBadge } from '@/components/ui/Badges';
 import { ChevronDownIcon } from '@/components/ui/Icons';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
-
-const PRIORITY_RANK = { urgent: 0, high: 1, medium: 2, low: 3 } as const;
-
-function isOverdueDate(dueDate: string | null): boolean {
-  if (!dueDate) return false;
-  return new Date(`${dueDate}T23:59:59Z`).getTime() < Date.now();
-}
 
 function waitingReason(task: TaskListItem, memberId: string): string {
   if (task.status === 'review') {
@@ -72,6 +66,7 @@ export function MyWorkView() {
   const [checkinErr, setCheckinErr] = useState<string | null>(null);
 
   const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [completedOpen, setCompletedOpen] = useState(false);
 
   const load = useCallback(async () => {
     setError(null);
@@ -118,7 +113,7 @@ export function MyWorkView() {
     if (!data) return [];
     return data.myTasks
       .filter((t) => t.status === 'in_progress' && !t.isBlocked && !waitingIds.has(t.id))
-      .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+      .sort((a, b) => compareWorkTasks(a, b));
   }, [data, waitingIds]);
 
   const doNextTasks = useMemo(() => {
@@ -127,7 +122,7 @@ export function MyWorkView() {
       .filter((t) => (t.status === 'ready' || t.status === 'backlog') && !t.isBlocked && !waitingIds.has(t.id))
       .sort((a, b) => {
         const s = (v: TaskListItem['status']) => (v === 'ready' ? 0 : 1);
-        return s(a.status) - s(b.status) || PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+        return s(a.status) - s(b.status) || compareWorkTasks(a, b);
       });
   }, [data, waitingIds]);
 
@@ -137,22 +132,39 @@ export function MyWorkView() {
       ...data.reviewQueue.map((task) => ({ task, kind: 'review' as const })),
       ...data.qaQueue.map((task) => ({ task, kind: 'qa' as const })),
     ];
-    return items.sort((a, b) => {
-      const aOver = isOverdueDate(a.task.dueDate) ? 0 : 1;
-      const bOver = isOverdueDate(b.task.dueDate) ? 0 : 1;
-      if (aOver !== bOver) return aOver - bOver;
-      if (PRIORITY_RANK[a.task.priority] !== PRIORITY_RANK[b.task.priority]) {
-        return PRIORITY_RANK[a.task.priority] - PRIORITY_RANK[b.task.priority];
-      }
-      return b.task.ageDays - a.task.ageDays;
-    });
+    return items.map((entry) => ({
+      ...entry,
+      canAct: canActOnApproval(data.member, entry.task, data.capacity.projectRoles.find((role) => role.projectId === entry.task.projectId)?.role ?? null),
+    })).sort((a, b) => Number(b.canAct) - Number(a.canAct) || compareWorkTasks(a.task, b.task));
   }, [data]);
 
   const blockedAttentionTasks = useMemo(() => {
     if (!data) return [];
     // Deduplicate: only show blockers this actor owns (blockers owned by someone else stay in Waiting on Others)
-    return data.blockersOwned;
+    return [...data.blockersOwned].sort((a, b) => compareWorkTasks(a, b));
   }, [data]);
+
+  const recommended = useMemo(() => {
+    if (!data) return null;
+    const candidates: WorkAction[] = [
+      ...blockedAttentionTasks.map((task) => ({ ...task, kind: 'blocker' as const })),
+      ...approvalsQueue.filter(({ canAct }) => canAct).map(({ task, kind }) => ({ ...task, kind })),
+      ...inProgressTasks.filter((task) => task.primaryOwnerId === data.member.id).map((task) => ({ ...task, kind: 'active' as const })),
+      ...doNextTasks.filter((task) => task.primaryOwnerId === data.member.id && task.unresolvedDependencyCount === 0).map((task) => ({
+        ...task, kind: task.status === 'ready' ? 'ready' as const : 'backlog' as const
+      })),
+      ...data.pendingExtensionDecisions.map((ext) => ({
+        kind: 'extension' as const, id: ext.taskId, title: ext.taskTitle, key: ext.taskKey,
+        priority: 'medium' as const, dueDate: ext.originalDueDate, ageDays: 0,
+      })),
+    ];
+    const context = [...(data.dependencyContext ?? []), ...data.myTasks, ...data.reviewQueue, ...data.qaQueue, ...data.blockersOwned, ...data.waitingFor];
+    const targets = [...new Map([
+      ...data.waitingFor, ...data.blockersOwned,
+      ...(data.dependencyContext ?? []).filter((task) => task.isBlocked || task.status === 'in_progress' || task.status === 'review' || task.status === 'qa'),
+    ].filter((task) => task.unresolvedDependencyCount > 0).map((task) => [task.id, task])).values()];
+    return recommendWorkAction(rankDependencyAwareActions(candidates, targets, context));
+  }, [data, blockedAttentionTasks, approvalsQueue, inProgressTasks, doNextTasks]);
 
   const handleSaveAvailability = async (e: FormEvent) => {
     e.preventDefault();
@@ -251,7 +263,7 @@ export function MyWorkView() {
       {/* Editorial Header + Inline Availability */}
       <header className="space-y-3">
         <div>
-          <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+          <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
             My Work
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -270,11 +282,11 @@ export function MyWorkView() {
               {AVAILABILITY_LABELS[member.availabilityStatus]}
             </span>
             <span style={{ color: 'var(--ink-muted)' }}>·</span>
-            <span className="font-mono-tabular" style={{ color: 'var(--ink-secondary)' }}>
+            <span className="tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
               {capacity.committedHours}h / {capacity.effectiveCapacityHours}h est.
             </span>
             <span
-              className="font-mono-tabular"
+              className="tabular-nums"
               style={{ color: capacity.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}
             >
               ({capacity.remainingCapacityHours >= 0
@@ -390,31 +402,77 @@ export function MyWorkView() {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
                 <p style={{ color: 'var(--ink-muted)' }}>In progress</p>
-                <p className="font-mono-tabular font-medium">{capacity.activeInProgressHours}h</p>
+                <p className="tabular-nums font-medium">{capacity.activeInProgressHours}h</p>
               </div>
               <div>
                 <p style={{ color: 'var(--ink-muted)' }}>Waiting for review/QA (50% reserve)</p>
-                <p className="font-mono-tabular font-medium">{capacity.waitingReviewQaReserveHours}h</p>
+                <p className="tabular-nums font-medium">{capacity.waitingReviewQaReserveHours}h</p>
               </div>
               <div>
                 <p style={{ color: 'var(--ink-muted)' }}>Review & QA queue (+2h each)</p>
-                <p className="font-mono-tabular font-medium">{capacity.reviewQaQueueHours}h</p>
+                <p className="tabular-nums font-medium">{capacity.reviewQaQueueHours}h</p>
               </div>
               <div>
                 <p style={{ color: 'var(--ink-muted)' }}>Planned near-term</p>
-                <p className="font-mono-tabular font-medium">{capacity.plannedNearTermHours}h</p>
+                <p className="tabular-nums font-medium">{capacity.plannedNearTermHours}h</p>
               </div>
             </div>
           </div>
         ) : null}
       </header>
 
+      <section aria-label="Next recommended action" className="cadence-surface p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3" style={{ borderLeft: '3px solid var(--accent-fill)' }}>
+        <div className="min-w-0 space-y-1">
+          <p className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--accent-text)' }}>Next recommended action</p>
+          {data.waitingFor.some((task) => task.primaryOwnerId === member.id && (task.status === 'review' || task.status === 'qa')) ? (
+            <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Your handed-off work is in review or QA. This is your next available action.</p>
+          ) : null}
+          {recommended ? (
+            <>
+              <h2 className="text-lg font-semibold wrap-break-word"><span className="text-xs tabular-nums mr-2" style={{ color: 'var(--ink-muted)' }}>{recommended.key}</span>{recommended.title}</h2>
+              <p className="text-sm" style={{ color: 'var(--ink-secondary)' }}>
+                {({
+                  blocker: 'You own the blocker. Resolve it to get work moving again.',
+                  review: 'A teammate is waiting for your review.',
+                  qa: 'A teammate is waiting for your QA verification.',
+                  active: 'Finish your highest-priority active work before starting more.',
+                  extension: 'A teammate needs your decision on a deadline.',
+                  ready: 'This assigned task is ready to start.',
+                  backlog: 'Review this assigned backlog task and prepare it for work.',
+                })[recommended.kind]}
+              </p>
+              {recommended.unblocks?.length ? (
+                <p className="text-xs flex flex-wrap items-baseline gap-x-2 gap-y-1" style={{ color: 'var(--status-warn-text)' }}>
+                  <span>Helps unblock</span>
+                  {recommended.unblocks.slice(0, 3).map((target) => (
+                    <button type="button" key={target.id} className="underline font-medium" onClick={() => openTask(target.id, { focusSection: 'dependencies' })} title={target.title}>{target.key}</button>
+                  ))}
+                  {recommended.unblocks.length > 3 ? <span>+{recommended.unblocks.length - 3} more</span> : null}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <p className="text-sm" style={{ color: 'var(--ink-secondary)' }}>
+              {data.waitingFor.length ? 'Your work is waiting on other teammates. Check the waiting queue below.' : 'No next action is required right now.'}
+            </p>
+          )}
+        </div>
+        {recommended ? (
+          <button type="button" className="cadence-btn-primary shrink-0" onClick={() => openTask(recommended.id, { focusSection: recommended.kind === 'extension' ? 'extensions' : recommended.kind === 'review' || recommended.kind === 'qa' ? 'review' : null })}>
+            {({
+              blocker: 'Resolve blocker', review: 'Open to review', qa: 'Open to verify QA',
+              active: 'Continue work', extension: 'Review request', ready: 'Open to start', backlog: 'Open task',
+            })[recommended.kind]}
+          </button>
+        ) : null}
+      </section>
+
       {/* Quick Progress Check-in */}
       {selectedTask ? (
         <form onSubmit={(e) => void handleCheckinSubmit(e)} className="cadence-surface p-4 space-y-3" style={{ borderColor: 'var(--accent-fill)' }}>
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">
-              Update for <span className="font-mono-tabular" style={{ color: 'var(--accent-text)' }}>{selectedTask.key}</span>: {selectedTask.title}
+              Update for <span className="tabular-nums" style={{ color: 'var(--accent-text)' }}>{selectedTask.key}</span>: {selectedTask.title}
             </h2>
             <button type="button" onClick={() => setSelectedTask(null)} className="cadence-btn-secondary text-xs py-1 min-h-8.5">Cancel</button>
           </div>
@@ -484,10 +542,75 @@ export function MyWorkView() {
         </div>
       ) : null}
 
+      {/* 1. Blocked (only blockers owned by this member) */}
+      {blockedAttentionTasks.length > 0 ? (
+        <section className="space-y-2">
+          <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--status-danger-text)', borderBottom: '1px solid var(--status-danger-border)' }}>
+            Blocked & Needs My Attention ({blockedAttentionTasks.length})
+          </h2>
+          <ul className="divide-y divide-(--border-default)">
+            {blockedAttentionTasks.map((t) => (
+              <li key={t.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pl-3" style={{ borderLeft: '2px solid var(--status-danger-border)' }}>
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
+                      {t.title}
+                    </button>
+                    <BlockedBadge />
+                  </div>
+                  <p className="text-xs" style={{ color: 'var(--status-danger-text)' }}>{t.blockerReason}</p>
+                  <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
+                    Next: {t.blockerNextAction ?? 'Review blocker'} · Owner: {t.blockerOwner?.displayName ?? 'Unassigned'}
+                  </p>
+                </div>
+                <button type="button" onClick={() => openTask(t.id, { focusSection: t.unresolvedDependencyCount ? 'dependencies' : null })} className="cadence-btn-secondary text-xs shrink-0">
+                  {t.unresolvedDependencyCount ? 'View prerequisites' : 'Resolve Blocker'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {/* 4. Needs My Review or QA */}
+      {approvalsQueue.length > 0 ? (
+        <section className="space-y-2">
+          <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
+            Needs My Review or QA
+            <span className="tabular-nums text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+              {approvalsQueue.length}
+            </span>
+          </h2>
+          <ul className="divide-y divide-(--border-default)">
+            {approvalsQueue.map(({ task, kind, canAct }) => (
+              <li key={`${kind}-${task.id}`} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" onClick={() => openTask(task.id)} className="text-left text-sm font-medium hover:underline">
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{task.key}</span>
+                      {task.title}
+                    </button>
+                    <StatusBadge status={task.status} />
+                    {isOverdueDate(task.dueDate) ? <BlockedBadge label="Overdue" /> : null}
+                  </div>
+                  <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+                    {task.projectName} · Owner: {task.primaryOwner?.displayName ?? 'Unassigned'} · Waiting {task.ageDays}d
+                  </p>
+                </div>
+                <button type="button" onClick={() => openTask(task.id, { focusSection: task.unresolvedDependencyCount ? 'dependencies' : 'review' })} className={`${canAct ? 'cadence-btn-primary' : 'cadence-btn-secondary'} text-xs shrink-0`}>
+                  {canAct ? (kind === 'review' ? 'Open to Review' : 'Open to Verify QA') : 'View task'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       {/* Needs My Action: Pending Extension Decisions */}
       {data.pendingExtensionDecisions.length > 0 ? (
         <section className="space-y-2">
-          <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--status-warn-text)', borderBottom: '1px solid var(--status-warn-border)' }}>
+          <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--status-warn-text)', borderBottom: '1px solid var(--status-warn-border)' }}>
             Pending Extension Decisions ({data.pendingExtensionDecisions.length})
           </h2>
           <ul className="divide-y divide-(--border-default)">
@@ -499,7 +622,7 @@ export function MyWorkView() {
                     onClick={() => openTask(ext.taskId, { focusSection: 'extensions' })}
                     className="text-left text-sm font-medium hover:underline"
                   >
-                    <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{ext.taskKey}</span>
+                    <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{ext.taskKey}</span>
                     {ext.taskTitle}
                   </button>
                   <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
@@ -519,81 +642,11 @@ export function MyWorkView() {
         </section>
       ) : null}
 
-      {/* 1. Blocked (only blockers owned by this member) */}
-      {blockedAttentionTasks.length > 0 ? (
-        <section className="space-y-2">
-          <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--status-danger-text)', borderBottom: '1px solid var(--status-danger-border)' }}>
-            Blocked & Needs My Attention ({blockedAttentionTasks.length})
-          </h2>
-          <ul className="divide-y divide-(--border-default)">
-            {blockedAttentionTasks.map((t) => (
-              <li key={t.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pl-3" style={{ borderLeft: '2px solid var(--status-danger-border)' }}>
-                <div className="space-y-0.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
-                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
-                      {t.title}
-                    </button>
-                    <BlockedBadge />
-                  </div>
-                  <p className="text-xs" style={{ color: 'var(--status-danger-text)' }}>{t.blockerReason}</p>
-                  <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                    Next: {t.blockerNextAction ?? 'Review blocker'} · Owner: {t.blockerOwner?.displayName ?? 'Unassigned'}
-                  </p>
-                </div>
-                <button type="button" onClick={() => openTask(t.id)} className="cadence-btn-danger text-xs shrink-0">
-                  Resolve Blocker
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-
-      {/* 2. Do Next (Ready / Backlog) */}
-      <section className="space-y-2">
-        <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
-          Do Next
-          <span className="font-mono-tabular text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
-            {doNextTasks.length}
-          </span>
-        </h2>
-        {doNextTasks.length === 0 ? (
-          <p className="text-sm py-2" style={{ color: 'var(--ink-muted)' }}>
-            No queued tasks waiting to be started.
-          </p>
-        ) : (
-          <ul className="divide-y divide-(--border-default)">
-            {doNextTasks.map((t) => (
-              <li key={t.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
-                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
-                      {t.title}
-                    </button>
-                    <PriorityBadge priority={t.priority} />
-                  </div>
-                  <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                    {t.projectName}
-                    {t.dueDate ? ` · Due ${formatShortDate(t.dueDate)}` : ''}
-                    {t.estimatedHours !== null ? ` · ${formatEstimate(t.estimatedHours, t.estimateUnit)}` : ''}
-                  </p>
-                </div>
-                <button type="button" onClick={() => openTask(t.id)} className="cadence-btn-primary text-xs shrink-0">
-                  Open to Start
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
       {/* 3. In Progress */}
-      <section className="space-y-2">
-        <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
+      {inProgressTasks.length > 0 ? (<section className="space-y-2">
+        <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
           In Progress
-          <span className="font-mono-tabular text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+          <span className="tabular-nums text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
             {inProgressTasks.length}
           </span>
         </h2>
@@ -608,7 +661,7 @@ export function MyWorkView() {
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
-                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
                       {t.title}
                     </button>
                     <PriorityBadge priority={t.priority} />
@@ -631,48 +684,53 @@ export function MyWorkView() {
             ))}
           </ul>
         )}
-      </section>
+      </section>) : null}
 
-      {/* 4. Needs My Review or QA */}
-      {approvalsQueue.length > 0 ? (
-        <section className="space-y-2">
-          <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
-            Needs My Review or QA
-            <span className="font-mono-tabular text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
-              {approvalsQueue.length}
-            </span>
-          </h2>
+      {/* 2. Do Next (Ready / Backlog) */}
+      {doNextTasks.length > 0 ? (<section className="space-y-2">
+        <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
+          Do Next
+          <span className="tabular-nums text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+            {doNextTasks.length}
+          </span>
+        </h2>
+        {doNextTasks.length === 0 ? (
+          <p className="text-sm py-2" style={{ color: 'var(--ink-muted)' }}>
+            No queued tasks waiting to be started.
+          </p>
+        ) : (
           <ul className="divide-y divide-(--border-default)">
-            {approvalsQueue.map(({ task, kind }) => (
-              <li key={`${kind}-${task.id}`} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            {doNextTasks.map((t) => (
+              <li key={t.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => openTask(task.id)} className="text-left text-sm font-medium hover:underline">
-                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{task.key}</span>
-                      {task.title}
+                    <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
+                      {t.title}
                     </button>
-                    <StatusBadge status={task.status} />
-                    {isOverdueDate(task.dueDate) ? <BlockedBadge label="Overdue" /> : null}
+                    <PriorityBadge priority={t.priority} />
                   </div>
                   <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                    {task.projectName} · Owner: {task.primaryOwner?.displayName ?? 'Unassigned'} · Waiting {task.ageDays}d
+                    {t.projectName}
+                    {t.dueDate ? ` · Due ${formatShortDate(t.dueDate)}` : ''}
+                    {t.estimatedHours !== null ? ` · ${formatEstimate(t.estimatedHours, t.estimateUnit)}` : ''}
                   </p>
                 </div>
-                <button type="button" onClick={() => openTask(task.id)} className="cadence-btn-primary text-xs shrink-0">
-                  {kind === 'review' ? 'Open to Review' : 'Open to Verify QA'}
+                <button type="button" onClick={() => openTask(t.id)} className="cadence-btn-primary text-xs shrink-0">
+                  {t.status === 'ready' && t.primaryOwnerId === member.id ? 'Open to Start' : 'Open Task'}
                 </button>
               </li>
             ))}
           </ul>
-        </section>
-      ) : null}
+        )}
+      </section>) : null}
 
       {/* 5. Waiting on Others */}
       {data.waitingFor.length > 0 ? (
         <section className="space-y-2">
-          <h2 className="font-editorial text-xl font-medium pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
+          <h2 className="text-xl font-semibold tracking-tight pb-2" style={{ color: 'var(--ink-primary)', borderBottom: '1px solid var(--border-strong)' }}>
             Waiting on Others
-            <span className="font-mono-tabular text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
+            <span className="tabular-nums text-sm font-normal ml-2" style={{ color: 'var(--ink-muted)' }}>
               {data.waitingFor.length}
             </span>
           </h2>
@@ -681,7 +739,7 @@ export function MyWorkView() {
               <li key={t.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="space-y-1 min-w-0">
                   <button type="button" onClick={() => openTask(t.id)} className="text-left text-sm font-medium hover:underline">
-                    <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
+                    <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
                     {t.title}
                   </button>
                   <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
@@ -695,7 +753,7 @@ export function MyWorkView() {
                           key={dep.taskId}
                           type="button"
                           onClick={() => openTask(dep.taskId)}
-                          className="underline font-mono-tabular"
+                          className="underline tabular-nums"
                           style={{ color: 'var(--accent-text)' }}
                         >
                           {dep.key} ({dep.primaryOwnerName ?? 'unowned'})
@@ -706,7 +764,7 @@ export function MyWorkView() {
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <StatusBadge status={t.status} />
-                  <span className="font-mono-tabular text-xs" style={{ color: 'var(--ink-muted)' }}>
+                  <span className="tabular-nums text-xs" style={{ color: 'var(--ink-muted)' }}>
                     {t.ageDays}d
                   </span>
                 </div>
@@ -730,6 +788,30 @@ export function MyWorkView() {
         </p>
       ) : null}
 
+      {(data.recentCompletedTasks?.length ?? 0) > 0 ? (
+        <section className="cadence-section-rule">
+          <button type="button" onClick={() => setCompletedOpen((v) => !v)} className="w-full py-3.5 flex items-center justify-between text-sm cadence-tap-target" aria-expanded={completedOpen}>
+            <span className="font-medium" style={{ color: 'var(--ink-primary)' }}>Recent Completed Work ({data.recentCompletedTasks!.length})</span>
+            <ChevronDownIcon className={`w-3.5 h-3.5 transition-transform ${completedOpen ? 'rotate-180' : ''}`} />
+          </button>
+          {completedOpen ? (
+            <ul className="pb-3 divide-y divide-(--border-default)">
+              {data.recentCompletedTasks!.map((task) => (
+                <li key={task.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <button type="button" onClick={() => openTask(task.id)} className="text-left text-sm font-medium hover:underline">
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>{task.key}</span>{task.title}
+                    </button>
+                    <p style={{ color: 'var(--ink-muted)' }}>{task.projectName}{task.completedAt ? ` · Completed ${formatRelativeTime(task.completedAt)}` : ''}</p>
+                  </div>
+                  <StatusBadge status="done" />
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+
       {data.recentCheckins.length > 0 ? (
         <section className="cadence-section-rule">
           <button
@@ -748,10 +830,10 @@ export function MyWorkView() {
               {data.recentCheckins.map((c) => (
                 <li key={c.id} className="py-2.5 text-xs">
                   <div className="flex justify-between gap-2">
-                    <button type="button" onClick={() => openTask(c.taskId)} className="font-mono-tabular font-semibold underline" style={{ color: 'var(--accent-text)' }}>
+                    <button type="button" onClick={() => openTask(c.taskId)} className="tabular-nums font-semibold underline" style={{ color: 'var(--accent-text)' }}>
                       {c.taskKey}: {c.taskTitle}
                     </button>
-                    <span className="font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                    <span className="tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                       {formatRelativeTime(c.createdAt)}
                     </span>
                   </div>

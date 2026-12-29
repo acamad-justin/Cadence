@@ -2,7 +2,7 @@
 
 ## Personality
 
-Quiet, precise, mature, professional, and editorial. Cadence is a private team operations workspace for engineering leads, developers, interns, designers, and executives. It is not a marketing site, an analytics template, or a clone of another SaaS product.
+Quiet, precise, mature, and professional. Cadence is a private team operations workspace for engineering leads, developers, interns, designers, and executives. It is not a marketing site, an analytics template, or a clone of another SaaS product.
 
 ## Dials
 
@@ -14,11 +14,11 @@ Quiet, precise, mature, professional, and editorial. Cadence is a private team o
 
 One restrained deep teal/green accent handles active navigation, primary actions, focus indicators, and completed progress. Light and dark themes are designed independently rather than mechanically inverted.
 
-### Light Theme (Warm Editorial Paper)
+### Light Theme (Warm Neutral)
 
 | Token | Value | Purpose |
 | --- | --- | --- |
-| `--bg-canvas` | `#f6f4ef` | Page canvas (warm unbleached paper) |
+| `--bg-canvas` | `#f6f4ef` | Page canvas (warm neutral) |
 | `--bg-surface` | `#fcfbf8` | Primary sheets, drawers, tables, left rail |
 | `--bg-subtle` | `#ede9e0` | Table headers, quiet contextual bands |
 | `--bg-hover` | `#f0ece3` | Row and menu hover feedback |
@@ -61,13 +61,13 @@ Status is always communicated with **glyph + text label + restrained color**, ne
 
 ## Typography
 
-- **Editorial Display (`Newsreader`, `--font-serif`)**: Custom wordmark (`Cadence`), top-level page titles, onboarding step headings, and major section anchors. Provides unmistakable identity and calm authority.
-- **UI & Body (`IBM Plex Sans`, `--font-sans`)**: Controls, prose, tables, task titles, and navigation. High legibility at compact operational density.
-- **Tabular Data (`IBM Plex Mono`, `--font-mono`)**: Task keys (`APP-101`), dates, effort estimates, phase indices (`01`, `02`), and progress ratios (`3/5`).
+- **Inter (variable sans-serif, `--font-cadence`)**: One consistent type family across the entire interface, including the wordmark, page and section headings, controls, navigation, tables, dialogs, and task details.
+- **Hierarchy**: Semi-bold page and section headings with tight letter spacing; medium-weight labels and controls; regular-weight body text.
+- **Tabular data**: Inter with tabular numerals for task keys, dates, effort estimates, phase indices, and progress ratios. No separate editorial or monospace UI face.
 
 ## Signature Motif & Wordmark
 
-- **`CadenceWordmark`**: Three stepped vertical cadence bars (evoking steady team rhythm and sequential phases) paired with the `Newsreader` wordmark.
+- **`CadenceWordmark`**: The approved three-segment C logomark, using forest green in light mode and white in dark mode, paired with a semi-bold Inter wordmark.
 - **`CadenceProgressRail`**: Segmented hairline progress bar that shows factual completed work in `--accent-fill` (with optional blocked segment marker in `--status-danger-text`) beside tabular `done/total` counts.
 
 ## Composition Principles
@@ -77,3 +77,11 @@ Status is always communicated with **glyph + text label + restrained color**, ne
 3. **Readable scale**: Avoid excessive micro-text (`10px` to `11px` is reserved strictly for tabular keys/glyphs, never full sentences).
 4. **Honest data**: Never show invented percentages, fabricated email delivery states, or "On track" when open work has no owner.
 5. **Accessibility**: Full keyboard navigation, visible `:focus-visible` outlines in `--accent-ring`, Escape-closable dialogs/menus, `cursor: pointer` on enabled interactive elements, and `44px` minimum tap targets on narrow viewports.
+
+## Desktop Navigation
+
+The fixed desktop sidebar defaults to 224 px and can collapse to a 64 px icon rail. The header control preserves the user's preference locally, navigation links retain accessible names and tooltips, and the active page remains highlighted. The mobile drawer is always full-label and independent of the desktop preference.
+
+## Task Workspace
+
+The project Tasks tab fills the available application viewport. Board lanes have fixed headings, independent keyboard-accessible vertical scroll, and a horizontal rail for narrow screens. The List view has its own scroll region and sticky table headings. Project title, tabs, search and filters stay outside the task scroll regions. For short viewports or expanded filters, the parent workspace can scroll without clipping tasks.

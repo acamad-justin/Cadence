@@ -13,6 +13,8 @@ import {
   type WorkspaceMember,
   type WorkspaceRole,
 } from '@/domain/types';
+import { isDeliveryRoleStaffed, isDeliveryRoleVacant } from '@/domain/role-staffing';
+import { allowedWorkspaceRoles, canManageWorkspaceRole } from '@/domain/permissions';
 import { apiRequest } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { CheckIcon, ChevronDownIcon } from '@/components/ui/Icons';
@@ -67,7 +69,11 @@ export function SetupWizard({
   // Step 2: Team state
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [invitations, setInvitations] = useState<WorkspaceInvitation[]>([]);
-  const [teamTab, setTeamTab] = useState<'profile' | 'invite'>('profile');
+  const [inviteNow, setInviteNow] = useState(false);
+  const [addedMemberIds, setAddedMemberIds] = useState<string[]>([]);
+  const [recordedInviteEmails, setRecordedInviteEmails] = useState<string[]>([]);
+  const availableRoles = session?.actor ? allowedWorkspaceRoles(session.actor) : [];
+  const canManageRole = (role: WorkspaceRole) => Boolean(session?.actor && canManageWorkspaceRole(session.actor, role));
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newTitle, setNewTitle] = useState('');
@@ -85,6 +91,8 @@ export function SetupWizard({
   const [projectTargetDate, setProjectTargetDate] = useState('');
   const [advancedProjectOpen, setAdvancedProjectOpen] = useState(false);
   const [savedProject, setSavedProject] = useState<Project | null>(null);
+  const [existingProjects, setExistingProjects] = useState<Project[]>([]);
+  const [projectLoading, setProjectLoading] = useState(Boolean(workspace?.onboardingProjectId));
 
   // Step 4: Responsibilities summary
   const [roleSlots, setRoleSlots] = useState<ProjectRoleSlot[]>([]);
@@ -101,6 +109,7 @@ export function SetupWizard({
   }, [hasWorkspace]);
 
   const loadExistingProject = useCallback(async (id: string) => {
+    setProjectLoading(true);
     try {
       const ws = await apiRequest<{ project: Project; roleSlots: ProjectRoleSlot[] }>(`/api/projects/${id}`);
       setSavedProject(ws.project);
@@ -114,28 +123,38 @@ export function SetupWizard({
       // Project may have been deleted; allow creating a new one
       setProjectId(null);
       setSavedProject(null);
-    }
-  }, []);
+      setProjectName('');
+      setProjectKey('');
+      setProjectSummary('');
+      setProjectTargetDate('');
+      setRoleSlots([]);
+      setError('The selected project could not be loaded. Choose another existing project or create a new one.');
+    } finally { setProjectLoading(false); }
+  }, [setProjectName, setProjectKey, setProjectSummary, setProjectTargetDate, setRoleSlots, setError, setProjectLoading]);
 
   useEffect(() => {
     if (!hasWorkspace) return;
     void Promise.resolve().then(() => loadTeam());
+    let active = true;
+    // The saved onboarding project is the only project that can be resumed automatically.
+    // New or unrelated projects are never selected implicitly.
+    apiRequest<Project[]>('/api/projects').then(list => { if (active) setExistingProjects(list); }).catch(() => undefined);
     const existingPid = workspace?.onboardingProjectId;
-    if (existingPid) {
-      void Promise.resolve().then(() => loadExistingProject(existingPid));
-    } else {
-      apiRequest<Project[]>('/api/projects')
-        .then((list) => {
-          const first = list[0];
-          if (first) {
-            setProjectId(first.id);
-            return loadExistingProject(first.id);
-          }
-          return undefined;
-        })
-        .catch(() => undefined);
-    }
+    if (existingPid) void Promise.resolve().then(() => { if (active) return loadExistingProject(existingPid); });
+    return () => { active = false; };
   }, [hasWorkspace, workspace?.onboardingProjectId, loadTeam, loadExistingProject]);
+
+  const chooseProject = (id: string) => {
+    setError(null);
+    if (id) { void loadExistingProject(id); return; }
+    setProjectId(null);
+    setSavedProject(null);
+    setProjectName('');
+    setProjectKey('');
+    setProjectSummary('');
+    setProjectTargetDate('');
+    setRoleSlots([]);
+  };
 
   const persistStep = async (next: Exclude<OnboardingStep, 'completed'>, nextProjectId?: string | null) => {
     if (!hasWorkspace || !canManage) return;
@@ -160,7 +179,7 @@ export function SetupWizard({
       return;
     }
     setActiveStep(next);
-    await persistStep(next);
+    await persistStep(next, next === 'responsibilities' && savedProject ? savedProject.id : undefined);
   };
 
   const handleAddProfile = async (e: FormEvent) => {
@@ -169,7 +188,7 @@ export function SetupWizard({
     setError(null);
     setNotice(null);
     try {
-      await apiRequest('/api/members', {
+      const added = await apiRequest<WorkspaceMember>('/api/members', {
         method: 'POST',
         body: JSON.stringify({
           displayName: newName.trim(),
@@ -178,7 +197,21 @@ export function SetupWizard({
           workspaceRole: newRole,
         }),
       });
+      setAddedMemberIds(previous => [...previous, added.id]);
       setNotice(`Added planning profile for ${newName.trim()}.`);
+      if (inviteNow) {
+        try {
+          await apiRequest('/api/workspace/invitations', {
+            method: 'POST',
+            body: JSON.stringify({ email: newEmail.trim(), workspaceRole: newRole }),
+          });
+          setRecordedInviteEmails(previous => [...previous, newEmail.trim().toLowerCase()]);
+          setNotice(`Added ${newName.trim()} and recorded an invitation. No email was sent; copy sign-in instructions below.`);
+        } catch (err) {
+          setError(`Profile created, but invitation was not recorded: ${err instanceof Error ? err.message : 'Try again from the teammate list.'}`);
+        }
+      }
+      setInviteNow(false);
       setNewName('');
       setNewEmail('');
       setNewTitle('');
@@ -192,8 +225,8 @@ export function SetupWizard({
     }
   };
 
-  const handleSendInvite = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleSendInvite = async (member: WorkspaceMember) => {
+    if (!canManageRole(member.workspaceRole) || member.authUserId) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -201,15 +234,14 @@ export function SetupWizard({
       await apiRequest('/api/workspace/invitations', {
         method: 'POST',
         body: JSON.stringify({
-          email: newEmail.trim(),
-          workspaceRole: newRole,
+          email: member.email,
+          workspaceRole: member.workspaceRole,
         }),
       });
+      setRecordedInviteEmails(previous => [...previous, member.email.toLowerCase()]);
       setNotice(
-        `Invitation recorded for ${newEmail.trim()} (${WORKSPACE_ROLE_LABELS[newRole]}). No email was sent automatically. Share the sign-in link directly so they can verify their email and join.`
+        `Invitation recorded for ${member.email} (${WORKSPACE_ROLE_LABELS[member.workspaceRole]}). No email was sent automatically. Share the sign-in link directly so they can verify their email and join.`
       );
-      setNewEmail('');
-      setNewRole('member');
       await loadTeam();
       notifyDataChanged();
     } catch (err) {
@@ -310,6 +342,7 @@ export function SetupWizard({
         });
       }
       setSavedProject(targetProject);
+      setExistingProjects(previous => [...previous.filter(p => p.id !== targetProject.id), targetProject]);
       setProjectId(targetProject.id);
       await persistStep('responsibilities', targetProject.id);
       await refreshSession();
@@ -349,14 +382,14 @@ export function SetupWizard({
   };
 
   const currentIdx = STEPS.findIndex((s) => s.id === activeStep);
-  const filledRolesCount = roleSlots.filter((s) => s.assignees.length > 0).length;
-  const vacantRolesCount = roleSlots.filter((s) => s.assignees.length === 0).length;
+  const filledRolesCount = roleSlots.filter(isDeliveryRoleStaffed).length;
+  const vacantRolesCount = roleSlots.filter(isDeliveryRoleVacant).length;
 
   return (
     <div className="max-w-4xl mx-auto py-4 px-2 space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+          <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
             {revisit ? 'Workspace Setup' : 'Set up your Cadence workspace'}
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -378,9 +411,9 @@ export function SetupWizard({
         {STEPS.map((step, idx) => {
           const isCompleted =
             (step.id === 'workspace' && hasWorkspace) ||
-            (step.id === 'team' && (members.length > 1 || invitations.some((i) => i.status === 'pending')) && idx < currentIdx) ||
+            (step.id === 'team' && (members.length > 1 || invitations.some((i) => i.status === 'pending'))) ||
             (step.id === 'project' && Boolean(savedProject)) ||
-            (idx < currentIdx && hasWorkspace);
+            (step.id === 'responsibilities' && Boolean(savedProject) && roleSlots.length > 0 && filledRolesCount > 0);
           const isActive = step.id === activeStep;
           const clickable = hasWorkspace && (idx <= currentIdx || isCompleted || Boolean(savedProject));
 
@@ -403,7 +436,7 @@ export function SetupWizard({
                 aria-current={isActive ? 'step' : undefined}
               >
                 <span
-                  className="w-6 h-6 rounded inline-flex items-center justify-center shrink-0 font-mono-tabular text-[11px] font-semibold"
+                  className="w-6 h-6 rounded inline-flex items-center justify-center shrink-0 tabular-nums text-[11px] font-semibold"
                   style={{
                     backgroundColor: isCompleted
                       ? 'var(--status-ok-bg)'
@@ -476,45 +509,15 @@ export function SetupWizard({
       {activeStep === 'team' ? (
         <section className="cadence-surface p-6 space-y-5">
           <div>
-            <h2 className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
-              Add or invite teammates
+            <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
+              Review your team
             </h2>
             <p className="text-xs mt-1 max-w-2xl" style={{ color: 'var(--ink-secondary)' }}>
-              A <strong>planning profile</strong> lets you assign tasks and roles right away before someone joins.
+              Existing teammates are kept as they are. Add only missing people, then continue to the project. A <strong>planning profile</strong> lets you assign tasks and roles right away before someone joins.
               A <strong>pending invitation</strong> authorizes their verified email to join when they sign in (no email is sent automatically until a mail provider is connected).
             </p>
           </div>
 
-          <div className="inline-flex rounded overflow-hidden" style={{ border: '1px solid var(--border-strong)' }} role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={teamTab === 'profile'}
-              onClick={() => setTeamTab('profile')}
-              className="px-3 py-1.5 text-xs font-medium cadence-tap-target"
-              style={{
-                backgroundColor: teamTab === 'profile' ? 'var(--accent-fill)' : 'var(--bg-surface)',
-                color: teamTab === 'profile' ? 'var(--accent-on-fill)' : 'var(--ink-secondary)',
-              }}
-            >
-              Add planning profile
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={teamTab === 'invite'}
-              onClick={() => setTeamTab('invite')}
-              className="px-3 py-1.5 text-xs font-medium cadence-tap-target"
-              style={{
-                backgroundColor: teamTab === 'invite' ? 'var(--accent-fill)' : 'var(--bg-surface)',
-                color: teamTab === 'invite' ? 'var(--accent-on-fill)' : 'var(--ink-secondary)',
-              }}
-            >
-              Invite account
-            </button>
-          </div>
-
-          {teamTab === 'profile' ? (
             <form onSubmit={(e) => void handleAddProfile(e)} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-end">
               <div>
                 <label htmlFor="sw-m-name" className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -536,46 +539,24 @@ export function SetupWizard({
               </div>
               <div className="flex gap-2">
                 <select aria-label="Workspace access" value={newRole} onChange={(e) => setNewRole(e.target.value as WorkspaceRole)} className="cadence-input text-xs flex-1 min-w-0">
-                  <option value="member">Member</option>
-                  <option value="lead">Lead</option>
-                  <option value="admin">Admin</option>
-                  <option value="viewer">Viewer</option>
+                  {availableRoles.map(role => <option key={role} value={role}>{WORKSPACE_ROLE_LABELS[role]}</option>)}
                 </select>
                 <button type="submit" disabled={busy} className="cadence-btn-primary text-xs">
                   Add
                 </button>
               </div>
+              <p className="sm:col-span-2 lg:col-span-4 text-xs" style={{ color: 'var(--ink-muted)' }}>Workspace access controls permissions: Admin includes Lead capabilities. Assign as many project responsibilities as needed in the next step.</p>
+              <label className="sm:col-span-2 lg:col-span-4 flex items-center gap-2 text-xs"><input type="checkbox" checked={inviteNow} onChange={e => setInviteNow(e.target.checked)} /> Record invitation now (no automatic email). You can invite later.</label>
             </form>
-          ) : (
-            <form onSubmit={(e) => void handleSendInvite(e)} className="flex flex-wrap gap-2.5 items-end">
-              <div className="flex-1 min-w-52">
-                <label htmlFor="sw-i-email" className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
-                  Email to invite *
-                </label>
-                <input id="sw-i-email" type="email" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} className="cadence-input w-full text-xs" placeholder="teammate@company.org" />
-              </div>
-              <div>
-                <label htmlFor="sw-i-role" className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
-                  Workspace access
-                </label>
-                <select id="sw-i-role" value={newRole} onChange={(e) => setNewRole(e.target.value as WorkspaceRole)} className="cadence-input text-xs">
-                  <option value="member">Member</option>
-                  <option value="lead">Lead</option>
-                  <option value="admin">Admin</option>
-                  <option value="viewer">Viewer</option>
-                </select>
-              </div>
-              <button type="submit" disabled={busy} className="cadence-btn-primary text-xs">
-                Record Invitation
-              </button>
-            </form>
-          )}
-
-          {/* Added teammates list */}
+          {/* Team directory: existing records and current-session additions are distinct. */}
           <div className="space-y-2 pt-2" style={{ borderTop: '1px solid var(--border-default)' }}>
             <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>
               Teammates ({members.length}) {invitations.filter((i) => i.status === 'pending').length > 0 ? `· Pending invitations (${invitations.filter((i) => i.status === 'pending').length})` : ''}
             </h3>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs" style={{ color: 'var(--ink-muted)' }}>
+              <span>{members.filter(m => !addedMemberIds.includes(m.id)).length} already in workspace</span>
+              <span>{members.filter(m => addedMemberIds.includes(m.id)).length} added in this setup session</span>
+            </div>
             <ul className="divide-y divide-(--border-default)">
               {members.map((m) => (
                 <li key={m.id} className="py-2.5 text-xs">
@@ -584,10 +565,7 @@ export function SetupWizard({
                       <input required value={editMemberName} onChange={(e) => setEditMemberName(e.target.value)} className="cadence-input text-xs py-1 min-h-8.5" aria-label="Edit name" />
                       <input value={editMemberTitle} onChange={(e) => setEditMemberTitle(e.target.value)} className="cadence-input text-xs py-1 min-h-8.5" placeholder="Title" aria-label="Edit title" />
                       <select value={editMemberRole} onChange={(e) => setEditMemberRole(e.target.value as WorkspaceRole)} className="cadence-input text-xs py-1 min-h-8.5" aria-label="Edit role">
-                        <option value="member">Member</option>
-                        <option value="lead">Lead</option>
-                        <option value="admin">Admin</option>
-                        <option value="viewer">Viewer</option>
+                        {availableRoles.map(role => <option key={role} value={role}>{WORKSPACE_ROLE_LABELS[role]}</option>)}
                       </select>
                       <button type="submit" disabled={busy} className="cadence-btn-primary text-xs py-1 min-h-8.5">Save</button>
                       <button type="button" onClick={() => setEditingMemberId(null)} className="cadence-btn-secondary text-xs py-1 min-h-8.5">Cancel</button>
@@ -596,15 +574,17 @@ export function SetupWizard({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         <span className="font-semibold" style={{ color: 'var(--ink-primary)' }}>{m.displayName}</span>
-                        <span className="ml-2 font-mono-tabular text-[11px]" style={{ color: 'var(--ink-muted)' }}>{m.email}</span>
+                        <span className="ml-2 text-[11px]" style={{ color: addedMemberIds.includes(m.id) ? 'var(--status-ok-text)' : 'var(--ink-muted)' }}>{addedMemberIds.includes(m.id) ? 'Added this session' : 'Existing'}</span>
+                        <span className="ml-2 tabular-nums text-[11px]" style={{ color: 'var(--ink-muted)' }}>{m.email}</span>
                         <span className="ml-2 px-1.5 py-0.5 text-[11px] rounded" style={{ backgroundColor: m.authUserId ? 'var(--status-ok-bg)' : 'var(--bg-subtle)', color: m.authUserId ? 'var(--status-ok-text)' : 'var(--ink-secondary)', border: `1px solid ${m.authUserId ? 'var(--status-ok-border)' : 'var(--border-default)'}` }}>
                           {m.authUserId ? 'Active account' : 'Planning profile'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
                         <span style={{ color: 'var(--ink-secondary)' }}>{WORKSPACE_ROLE_LABELS[m.workspaceRole]}</span>
-                        {!m.authUserId && m.id !== session?.actor?.id ? (
+                        {!m.authUserId && m.id !== session?.actor?.id && canManageRole(m.workspaceRole) ? (
                           <>
+                            {!invitations.some(i => i.status === 'pending' && i.email.toLowerCase() === m.email.toLowerCase()) && <button type="button" disabled={busy} onClick={() => void handleSendInvite(m)} className="text-xs underline" style={{ color: 'var(--accent-text)' }}>Record invitation</button>}
                             <button
                               type="button"
                               onClick={() => {
@@ -639,29 +619,29 @@ export function SetupWizard({
                 .map((inv) => (
                   <li key={inv.id} className="py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="font-mono-tabular">{inv.email}</span>
+                      <span className="tabular-nums">{inv.email}</span>
                       <span
                         className="ml-2 px-1.5 py-0.5 text-[11px] rounded"
                         style={{ backgroundColor: 'var(--status-info-bg)', color: 'var(--status-info-text)', border: '1px solid var(--status-info-border)' }}
                       >
-                        Pending invitation · no email sent
+                        {recordedInviteEmails.includes(inv.email.toLowerCase()) ? 'Recorded this session' : 'Existing invitation'} · no email sent
                       </span>
                     </div>
                     <div className="flex items-center gap-3">
                       <span style={{ color: 'var(--ink-secondary)' }}>{WORKSPACE_ROLE_LABELS[inv.workspaceRole]}</span>
-                      <button type="button" onClick={() => void handleCopyInviteInstructions(inv.email)} className="text-xs underline" style={{ color: 'var(--accent-text)' }}>
+                      {canManageRole(inv.workspaceRole) && <><button type="button" onClick={() => void handleCopyInviteInstructions(inv.email)} className="text-xs underline" style={{ color: 'var(--accent-text)' }}>
                         Copy instructions
                       </button>
                       <button type="button" disabled={busy} onClick={() => void handleRevokeInvite(inv.id)} className="text-xs underline" style={{ color: 'var(--status-danger-text)' }}>
                         Revoke
-                      </button>
+                      </button></>}
                     </div>
                   </li>
                 ))}
             </ul>
           </div>
 
-          <div className="flex items-center justify-between pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+          <div className="sticky bottom-0 z-10 flex items-center justify-between gap-2 py-3 -mx-6 px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
             <button type="button" onClick={() => void goToStep('workspace')} className="cadence-btn-secondary text-xs">
               Back
             </button>
@@ -676,14 +656,21 @@ export function SetupWizard({
       {activeStep === 'project' ? (
         <form onSubmit={(e) => void handleSaveProject(e)} className="cadence-surface p-6 space-y-4">
           <div>
-            <h2 className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
-              {savedProject ? `Update ${savedProject.key}: ${savedProject.name}` : 'Create your first project'}
+            <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
+              {projectLoading ? 'Loading project…' : savedProject ? `Configure ${savedProject.key}: ${savedProject.name}` : 'Choose or create a project'}
             </h2>
             <p className="text-xs mt-1" style={{ color: 'var(--ink-secondary)' }}>
-              Define the core goal now. Phases, milestones, and tasks can be added right after setup.
+              Continue with the configured project, choose a different existing project explicitly, or create a new one. No existing projects are modified unless you save their details.
             </p>
           </div>
 
+          {existingProjects.length > 0 && <div className="space-y-1">
+            <label htmlFor="sw-existing-project" className="text-xs font-medium">Project to configure</label>
+            <select id="sw-existing-project" disabled={busy || projectLoading} value={projectId ?? ''} onChange={e => chooseProject(e.target.value)} className="cadence-input w-full">
+              <option value="">Create new project</option>
+              {existingProjects.map(p => <option key={p.id} value={p.id}>{p.key}: {p.name}{p.id === workspace?.onboardingProjectId ? ' (saved setup project)' : ''}</option>)}
+            </select>
+          </div>}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="sm:col-span-2">
               <label htmlFor="sw-p-name" className="block text-xs font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -713,7 +700,7 @@ export function SetupWizard({
                 value={projectKey}
                 onChange={(e) => setProjectKey(e.target.value.toUpperCase())}
                 placeholder="CORE"
-                className="cadence-input w-full font-mono-tabular uppercase"
+                className="cadence-input w-full tabular-nums uppercase"
               />
             </div>
           </div>
@@ -762,11 +749,11 @@ export function SetupWizard({
             ) : null}
           </div>
 
-          <div className="flex items-center justify-between pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+          <div className="sticky bottom-0 z-10 flex items-center justify-between gap-2 py-3 -mx-6 px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
             <button type="button" onClick={() => void goToStep('team')} className="cadence-btn-secondary text-xs">
               Back
             </button>
-            <button type="submit" disabled={busy} className="cadence-btn-primary text-xs">
+            <button type="submit" disabled={busy || projectLoading} className="cadence-btn-primary text-xs">
               {busy ? 'Saving...' : savedProject ? 'Save & Next: Responsibilities' : 'Create Project & Next'}
             </button>
           </div>
@@ -777,7 +764,7 @@ export function SetupWizard({
       {activeStep === 'responsibilities' ? (
         <section className="cadence-surface p-6 space-y-5">
           <div>
-            <h2 className="font-editorial text-xl font-medium" style={{ color: 'var(--ink-primary)' }}>
+            <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--ink-primary)' }}>
               Define and assign project responsibilities
             </h2>
             <p className="text-xs mt-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -787,7 +774,7 @@ export function SetupWizard({
             </p>
           </div>
 
-          {projectId ? (
+          {projectLoading ? <p className="text-xs" role="status">Loading configured project…</p> : projectId && savedProject ? (
             <ProjectResponsibilitiesBoard
               projectId={projectId}
               canManage={canManage}
@@ -816,23 +803,23 @@ export function SetupWizard({
             </div>
             <div>
               <p style={{ color: 'var(--ink-muted)' }}>Project</p>
-              <p className="font-semibold mt-0.5">{savedProject ? savedProject.key : 'Pending'}</p>
+              <p className="font-semibold mt-0.5">{savedProject ? `${savedProject.key}: ${savedProject.name}` : 'Pending'}</p>
             </div>
             <div>
               <p style={{ color: 'var(--ink-muted)' }}>Roles</p>
               <p className="font-semibold mt-0.5">
-                {filledRolesCount} filled · {vacantRolesCount} vacant
+                {filledRolesCount} delivery roles staffed · {vacantRolesCount} vacant
               </p>
             </div>
           </div>
 
-          <div className="flex items-center justify-between pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+          <div className="sticky bottom-0 z-10 flex items-center justify-between gap-2 py-3 -mx-6 px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
             <button type="button" onClick={() => void goToStep('project')} className="cadence-btn-secondary text-xs">
               Back
             </button>
             <button
               type="button"
-              disabled={busy || !projectId}
+              disabled={busy || !projectId || !savedProject || projectLoading}
               onClick={() => void handleFinishSetup()}
               className="cadence-btn-primary text-xs"
             >

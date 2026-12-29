@@ -7,7 +7,6 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 
 import {
   AVAILABILITY_LABELS,
-  PRIMARY_PROJECT_ROLES,
   PROJECT_ROLE_LABELS,
   WORKSPACE_ROLE_LABELS,
   type AvailabilityStatus,
@@ -15,9 +14,12 @@ import {
   type ProjectRole,
   type TaskListItem,
   type Workspace,
+  type WorkspaceInvitation,
   type WorkspaceMember,
   type WorkspaceRole,
 } from '@/domain/types';
+import { allowedWorkspaceRoles, canManageWorkspaceRole } from '@/domain/permissions';
+import { NEAR_TERM_DAYS, QUEUE_ITEM_HOURS, READY_NEAR_TERM_FACTOR, SUPPORTING_IN_PROGRESS_FACTOR, WAITING_REVIEW_QA_RESERVE_FACTOR } from '@/domain/capacity';
 import { apiRequest } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { LoadBandBadge, StatusBadge } from '@/components/ui/Badges';
@@ -37,6 +39,8 @@ interface TeamPayload {
   projects: Array<{ id: string; key: string; name: string; canManage: boolean }>;
   capacityByMember: Record<string, MemberCapacitySummary>;
   activeTasksByMember: Record<string, TaskListItem[]>;
+  nextAssignmentsByMember?: Record<string, TaskListItem[]>;
+  invitations?: WorkspaceInvitation[];
   canManageInvitations: boolean;
 }
 
@@ -44,23 +48,15 @@ function formatRoleNames(r: { role: ProjectRole; roleNames?: string[] }): string
   return r.roleNames && r.roleNames.length > 0 ? r.roleNames.join(', ') : PROJECT_ROLE_LABELS[r.role];
 }
 
-function roleOptionsFor(currentRole?: ProjectRole): ProjectRole[] {
-  if (currentRole && !PRIMARY_PROJECT_ROLES.includes(currentRole)) {
-    return [...PRIMARY_PROJECT_ROLES, currentRole];
-  }
-  return [...PRIMARY_PROJECT_ROLES];
-}
-
 export function TeamAccessView() {
   const router = useRouter();
-  const { dataVersion, notifyDataChanged, refreshSession, openTask } = useSession();
+  const { session, dataVersion, notifyDataChanged, refreshSession, openTask } = useSession();
   const [data, setData] = useState<TeamPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [assignProjectId, setAssignProjectId] = useState('');
-  const [assignRole, setAssignRole] = useState<ProjectRole>('backend');
   const [assignBusy, setAssignBusy] = useState(false);
   const [assignError, setAssignError] = useState<string | null>(null);
   const [assignMsg, setAssignMsg] = useState<string | null>(null);
@@ -71,6 +67,11 @@ export function TeamAccessView() {
   const [memberEmail, setMemberEmail] = useState('');
   const [memberTitle, setMemberTitle] = useState('');
   const [memberRole, setMemberRole] = useState<WorkspaceRole>('member');
+  const [inviteNow, setInviteNow] = useState(false);
+  const [search, setSearch] = useState('');
+  const [availability, setAvailability] = useState('all');
+  const [capacity, setCapacity] = useState('all');
+  const availableRoles = session?.actor ? allowedWorkspaceRoles(session.actor) : [];
   const [memberAvailability, setMemberAvailability] = useState<AvailabilityStatus>('available');
   const [memberCapacity, setMemberCapacity] = useState('32');
   const [memberBusy, setMemberBusy] = useState(false);
@@ -137,7 +138,19 @@ export function TeamAccessView() {
           weeklyCapacityHours: Number(memberCapacity),
         }),
       });
-      setMemberSuccess(`Added ${memberName} to the team.`);
+      let invitationFailed = false;
+      let result = `Added ${memberName} to the team.`;
+      if (inviteNow) {
+        try {
+          await apiRequest('/api/workspace/invitations', { method: 'POST', body: JSON.stringify({ email: memberEmail, workspaceRole: memberRole }) });
+          result += ' Invitation recorded (no email sent). Copy sign-in instructions in Settings.';
+        } catch (err) {
+          invitationFailed = true;
+          result += ` Invitation was not recorded: ${err instanceof Error ? err.message : 'Try again under Settings.'}`;
+        }
+      }
+      setMemberSuccess(result);
+      setInviteNow(false);
       setMemberName('');
       setMemberEmail('');
       setMemberTitle('');
@@ -148,7 +161,7 @@ export function TeamAccessView() {
       await refreshSession();
       notifyDataChanged();
       const returnProject = data?.projects.find((project) => project.id === returnProjectId && project.canManage);
-      if (returnProject) {
+      if (returnProject && !invitationFailed) {
         router.push('/projects/' + encodeURIComponent(returnProject.id) + '?tab=members&member=' + encodeURIComponent(addedMember.id));
       } else {
         await load();
@@ -160,24 +173,18 @@ export function TeamAccessView() {
     }
   };
 
-  const handleAssignProjectRole = async (projectId: string, memberId: string, projectRole: ProjectRole) => {
+  const handleRecordInvitation = async (member: WorkspaceMember) => {
+    if (!session?.actor || !canManageWorkspaceRole(session.actor, member.workspaceRole) || member.authUserId) return;
     setAssignBusy(true);
     setAssignError(null);
     setAssignMsg(null);
     try {
-      await apiRequest(`/api/projects/${projectId}/members`, {
-        method: 'POST',
-        body: JSON.stringify({ memberId, projectRole }),
-      });
-      setAssignMsg('Project responsibility updated.');
-      setAssignProjectId('');
+      await apiRequest('/api/workspace/invitations', { method: 'POST', body: JSON.stringify({ email: member.email, workspaceRole: member.workspaceRole }) });
+      setAssignMsg('Invitation recorded. No email was sent; copy sign-in instructions in Settings.');
       notifyDataChanged();
       await load();
-    } catch (err) {
-      setAssignError(err instanceof Error ? err.message : 'Unable to update project role.');
-    } finally {
-      setAssignBusy(false);
-    }
+    } catch (err) { setAssignError(err instanceof Error ? err.message : 'Unable to record invitation.'); }
+    finally { setAssignBusy(false); }
   };
 
   const handleRemoveFromProject = async (projectId: string, memberId: string) => {
@@ -200,11 +207,19 @@ export function TeamAccessView() {
   if (error) return <ErrorState message={error} onRetry={() => void load()} />;
   if (!data) return null;
 
+  const filteredMembers = data.members.filter(m => {
+    const cap = data.capacityByMember[m.id];
+    const query = search.trim().toLowerCase();
+    return (!query || [m.displayName, m.title, m.email, ...(data.rolesByMember[m.id] ?? []).map(formatRoleNames)].some(text => text.toLowerCase().includes(query))) &&
+      (availability === 'all' || m.availabilityStatus === availability) &&
+      (capacity === 'all' || (capacity === 'unknown' ? Boolean(cap?.unestimatedActiveCount) : capacity === 'waiting' ? Boolean(cap?.waitingReviewQaCount) : cap?.loadBand === capacity && (capacity !== 'has_bandwidth' || !cap.unestimatedActiveCount)));
+  });
   const returnProject = data.projects.find((project) => project.id === returnProjectId && project.canManage);
   const selectedMember = selectedMemberId ? data.members.find((m) => m.id === selectedMemberId) ?? null : null;
   const selectedRoles = selectedMember ? data.rolesByMember[selectedMember.id] ?? [] : [];
   const selectedCapacity = selectedMember ? data.capacityByMember[selectedMember.id] ?? null : null;
   const selectedTasks = selectedMember ? data.activeTasksByMember[selectedMember.id] ?? [] : [];
+  const suggestedTasks = selectedMember ? data.nextAssignmentsByMember?.[selectedMember.id] ?? [] : [];
   const manageableUnassignedProjects = selectedMember
     ? data.projects.filter((p) => p.canManage && !selectedRoles.some((r) => r.projectId === p.id))
     : [];
@@ -213,11 +228,11 @@ export function TeamAccessView() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+          <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
             Team
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
-            People, project responsibilities, account state, availability, and capacity. Select a person to view details.
+            Compare planned weekly capacity and project responsibilities. Select a person to see the breakdown.
           </p>
         </div>
         {data.canManageInvitations ? (
@@ -258,6 +273,15 @@ export function TeamAccessView() {
         />
       ) : (
         <div className="cadence-surface overflow-hidden">
+          <div className="flex flex-wrap items-end gap-2 p-3" style={{ borderBottom: '1px solid var(--border-default)' }}>
+            <label className="text-xs grow min-w-40">Search people<input type="search" className="cadence-input w-full mt-1" placeholder="Name or project responsibility" value={search} onChange={e => setSearch(e.target.value)} /></label>
+            <label className="text-xs">Availability<select className="cadence-input block mt-1" value={availability} onChange={e => setAvailability(e.target.value)}><option value="all">All availability</option>{Object.entries(AVAILABILITY_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
+            <label className="text-xs">Workload<select className="cadence-input block mt-1" value={capacity} onChange={e => setCapacity(e.target.value)}><option value="all">All workload</option><option value="has_bandwidth">Has bandwidth (estimated)</option><option value="overloaded">Overloaded</option><option value="full">Full</option><option value="balanced">Balanced</option><option value="waiting">Waiting review/QA</option><option value="unknown">Unknown estimates</option><option value="out_of_office">Out of office</option></select></label>
+            <button className="cadence-btn-secondary" onClick={() => { setSearch(''); setAvailability('all'); setCapacity('all'); }}>Clear</button>
+          </div>
+          <p className="px-3 pt-2 text-xs" style={{ color: 'var(--ink-muted)' }}>Capacity estimates include active commitments, reserved review/QA rework and Ready work due within the next {NEAR_TERM_DAYS} days (including overdue items). They are not time-tracking figures.</p>
+          <p className="px-3 pt-2 text-xs" style={{ color: 'var(--ink-muted)' }} aria-live="polite">{filteredMembers.length} of {data.members.length} teammates</p>
+          {filteredMembers.length === 0 && <p className="p-4 text-sm">No matching teammates. Try adjusting the filters.</p>}
           <div className="hidden md:block overflow-x-auto">
             <table className="cadence-table">
               <thead>
@@ -266,11 +290,11 @@ export function TeamAccessView() {
                   <th>Projects & Roles</th>
                   <th>Current Work</th>
                   <th>Availability</th>
-                  <th>Capacity</th>
+                  <th>Weekly capacity (est.)</th>
                 </tr>
               </thead>
               <tbody>
-                {data.members.map((m) => {
+                {filteredMembers.map((m) => {
                   const roles = data.rolesByMember[m.id] ?? [];
                   const cap = data.capacityByMember[m.id];
                   return (
@@ -301,7 +325,7 @@ export function TeamAccessView() {
                               {m.displayName}
                             </button>
                             <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
-                              {m.title || WORKSPACE_ROLE_LABELS[m.workspaceRole]}
+                              {m.title ? `${m.title} · ` : ''}{WORKSPACE_ROLE_LABELS[m.workspaceRole]}
                               {' · '}
                               {m.authUserId ? 'Active account' : 'Planning profile'}
                             </p>
@@ -331,13 +355,13 @@ export function TeamAccessView() {
                           <div className="space-y-0.5">
                             <div className="flex items-center gap-2">
                               <LoadBandBadge band={cap.loadBand} />
-                              <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                              <span className="tabular-nums text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                                 {cap.committedHours}h / {cap.effectiveCapacityHours}h
                               </span>
                             </div>
-                            <p className="font-mono-tabular text-[11px]" style={{ color: cap.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-muted)' }}>
+                            <p className="tabular-nums text-[11px]" style={{ color: cap.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-muted)' }}>
                               {cap.remainingCapacityHours >= 0
-                                ? `~${cap.remainingCapacityHours}h free`
+                                ? cap.unestimatedActiveCount > 0 ? `~${cap.remainingCapacityHours}h before unknown work` : `~${cap.remainingCapacityHours}h free`
                                 : `${Math.abs(cap.remainingCapacityHours)}h over`}
                               {cap.unestimatedActiveCount > 0 ? ` · +${cap.unestimatedActiveCount} unestimated` : ''}
                             </p>
@@ -354,7 +378,7 @@ export function TeamAccessView() {
           </div>
 
           <ul className="md:hidden divide-y divide-(--border-default)">
-            {data.members.map((m) => {
+            {filteredMembers.map((m) => {
               const roles = data.rolesByMember[m.id] ?? [];
               const cap = data.capacityByMember[m.id];
               return (
@@ -378,6 +402,7 @@ export function TeamAccessView() {
                       </div>
                       {cap ? <LoadBandBadge band={cap.loadBand} /> : null}
                     </div>
+                    {cap && cap.unestimatedActiveCount > 0 && <p className="text-[11px]" style={{ color: 'var(--status-warn-text)' }}>Estimate incomplete ({cap.unestimatedActiveCount} tasks)</p>}
                     <p className="text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
                       {roles.length === 0 ? 'No project assigned' : roles.map((r) => `${r.projectKey}: ${formatRoleNames(r)}`).join(' · ')}
                     </p>
@@ -425,19 +450,19 @@ export function TeamAccessView() {
               {selectedCapacity ? (
                 <>
                   <div>
-                    <p style={{ color: 'var(--ink-muted)' }}>Committed / Effective (est.)</p>
-                    <p className="font-mono-tabular font-medium mt-0.5">
+                    <p style={{ color: 'var(--ink-muted)' }}>Committed / effective weekly hours (est.)</p>
+                    <p className="tabular-nums font-medium mt-0.5">
                       {selectedCapacity.committedHours}h / {selectedCapacity.effectiveCapacityHours}h
                     </p>
-                    <p className="font-mono-tabular mt-0.5" style={{ color: selectedCapacity.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-muted)' }}>
+                    <p className="tabular-nums mt-0.5" style={{ color: selectedCapacity.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-muted)' }}>
                       {selectedCapacity.remainingCapacityHours >= 0
-                        ? `~${selectedCapacity.remainingCapacityHours}h free`
+                        ? selectedCapacity.unestimatedActiveCount > 0 ? `~${selectedCapacity.remainingCapacityHours}h before unknown work` : `~${selectedCapacity.remainingCapacityHours}h free`
                         : `${Math.abs(selectedCapacity.remainingCapacityHours)}h over`}
                     </p>
                   </div>
                   <div>
                     <p style={{ color: 'var(--ink-muted)' }}>Waiting for review/QA</p>
-                    <p className="font-mono-tabular font-medium mt-0.5">
+                    <p className="tabular-nums font-medium mt-0.5">
                       {selectedCapacity.waitingReviewQaCount} task(s) ({selectedCapacity.waitingReviewQaReserveHours}h reserve)
                     </p>
                     {selectedCapacity.unestimatedActiveCount > 0 ? (
@@ -449,6 +474,34 @@ export function TeamAccessView() {
                 </>
               ) : null}
             </div>
+
+            {selectedCapacity && (
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Weekly workload breakdown</h3>
+                <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>Estimated current commitments and Ready tasks due within {NEAR_TERM_DAYS} days, including overdue Ready tasks. Available hours are adjusted for each teammate based on availability; these are planning estimates, not actual time worked.</p>
+                <dl className="divide-y divide-(--border-default) rounded text-xs" style={{ border: '1px solid var(--border-default)' }}>
+                  {[
+                    { label: 'Owned work in progress', hours: selectedCapacity.activeInProgressHours, note: `${selectedCapacity.activeInProgressCount} task(s), full estimated effort` },
+                    { label: 'Owned work waiting for Review/QA', hours: selectedCapacity.waitingReviewQaReserveHours, note: `${selectedCapacity.waitingReviewQaCount} task(s), ${WAITING_REVIEW_QA_RESERVE_FACTOR * 100}% reserved for changes and follow-up` },
+                    { label: 'Owned near-term Ready work', hours: selectedCapacity.plannedNearTermHours, note: `${selectedCapacity.readyNearTermCount} task(s), ${READY_NEAR_TERM_FACTOR * 100}% planned effort` },
+                    { label: 'Supporting work', hours: selectedCapacity.supportingHours, note: `${SUPPORTING_IN_PROGRESS_FACTOR * 100}% of estimated in-progress tasks supported` },
+                    { label: 'Review queue', hours: selectedCapacity.reviewQueueCount * QUEUE_ITEM_HOURS, note: `${selectedCapacity.reviewQueueCount} task(s), ${QUEUE_ITEM_HOURS}h each` },
+                    { label: 'QA queue', hours: selectedCapacity.qaQueueCount * QUEUE_ITEM_HOURS, note: `${selectedCapacity.qaQueueCount} task(s), ${QUEUE_ITEM_HOURS}h each` },
+                  ].map(row => <div key={row.label} className="px-3 py-2 flex items-start justify-between gap-3">
+                    <dt><span className="font-medium">{row.label}</span><span className="block mt-0.5" style={{ color: 'var(--ink-muted)' }}>{row.note}</span></dt>
+                    <dd className="font-medium tabular-nums whitespace-nowrap">{row.hours}h</dd>
+                  </div>)}
+                  <div className="px-3 py-2 flex items-center justify-between gap-3"><dt className="font-semibold">Total committed (estimated)</dt><dd className="font-semibold tabular-nums">{selectedCapacity.committedHours}h</dd></div>
+                </dl>
+                {selectedCapacity.unestimatedActiveCount > 0 && <p className="text-xs" style={{ color: 'var(--status-warn-text)' }}>There are {selectedCapacity.unestimatedActiveCount} unestimated active task(s). Remaining hours may overstate actual capacity.</p>}
+              </section>
+            )}
+
+            {!selectedMember.authUserId && session?.actor && canManageWorkspaceRole(session.actor, selectedMember.workspaceRole) && (
+              (data.invitations ?? []).some(inv => inv.status === 'pending' && inv.email.toLowerCase() === selectedMember.email.toLowerCase())
+                ? <Link href="/settings?tab=access" className="cadence-btn-secondary text-xs">Pending invitation: manage in Settings</Link>
+                : <button type="button" disabled={assignBusy} onClick={() => void handleRecordInvitation(selectedMember)} className="cadence-btn-secondary text-xs">Record invitation for this profile</button>
+            )}
 
             {/* Project Responsibilities */}
             <section className="space-y-2.5">
@@ -466,7 +519,7 @@ export function TeamAccessView() {
                       <li key={r.projectId} className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded text-xs" style={{ border: '1px solid var(--border-default)' }}>
                         <div className="min-w-0">
                           <span className="font-medium">
-                            <span className="font-mono-tabular mr-1" style={{ color: 'var(--accent-text)' }}>{r.projectKey}</span>
+                            <span className="tabular-nums mr-1" style={{ color: 'var(--accent-text)' }}>{r.projectKey}</span>
                             {r.projectName}
                           </span>
                           <p className="text-[11px] mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
@@ -484,24 +537,13 @@ export function TeamAccessView() {
                         </div>
                         {canManage ? (
                           <div className="flex items-center gap-2">
-                            <select
-                              aria-label={`Role on ${r.projectName}`}
-                              value={r.role}
-                              disabled={assignBusy}
-                              onChange={(e) => void handleAssignProjectRole(r.projectId, selectedMember.id, e.target.value as ProjectRole)}
-                              className="cadence-input text-xs py-1 min-h-8.5"
-                            >
-                              {roleOptionsFor(r.role).map((role) => (
-                                <option key={role} value={role}>{PROJECT_ROLE_LABELS[role]}</option>
-                              ))}
-                            </select>
                             <button
                               type="button"
                               disabled={assignBusy}
                               onClick={() => void handleRemoveFromProject(r.projectId, selectedMember.id)}
                               className="cadence-btn-secondary text-xs py-1 min-h-8.5"
                             >
-                              Remove
+                              Remove project access
                             </button>
                           </div>
                         ) : (
@@ -517,9 +559,7 @@ export function TeamAccessView() {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (assignProjectId) {
-                      void handleAssignProjectRole(assignProjectId, selectedMember.id, assignRole);
-                    }
+                    if (assignProjectId) router.push(`/projects/${encodeURIComponent(assignProjectId)}?tab=responsibilities`);
                   }}
                   className="flex flex-wrap gap-2 pt-2"
                   style={{ borderTop: '1px solid var(--border-default)' }}
@@ -535,27 +575,27 @@ export function TeamAccessView() {
                       <option key={p.id} value={p.id}>{p.key}: {p.name}</option>
                     ))}
                   </select>
-                  <select
-                    aria-label="Project responsibility"
-                    value={assignRole}
-                    onChange={(e) => setAssignRole(e.target.value as ProjectRole)}
-                    className="cadence-input text-xs"
-                  >
-                    {PRIMARY_PROJECT_ROLES.map((role) => (
-                      <option key={role} value={role}>{PROJECT_ROLE_LABELS[role]}</option>
-                    ))}
-                  </select>
                   <button type="submit" disabled={assignBusy || !assignProjectId} className="cadence-btn-primary text-xs">
-                    Assign
+                    Open staffing plan
                   </button>
                 </form>
               ) : null}
             </section>
 
+            {suggestedTasks.length > 0 ? (
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Suggested next assignments</h3>
+                <p className="text-xs" style={{color:'var(--ink-secondary)'}}>Unassigned work matching the staffed role of this teammate, estimated capacity and resolved dependencies. Review before assigning.</p>
+                <ul className="space-y-2">{suggestedTasks.map(t=><li key={t.id} className="cadence-surface p-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <button type="button" className="text-xs text-left font-medium hover:underline" onClick={()=>{setSelectedMemberId(null);openTask(t.id);}}>{t.key} · {t.title}</button>
+                  <span className="text-xs tabular-nums" style={{color:'var(--ink-muted)'}}>{t.responsibleRoleName} · {t.estimatedHours}h</span>
+                </li>)}</ul>
+              </section>
+            ) : null}
             {/* Current Open Tasks */}
             <section className="space-y-2">
               <h3 className="text-xs font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-                Current Open Tasks ({selectedTasks.length})
+                Current work and responsibilities ({selectedTasks.length})
               </h3>
               {selectedTasks.length === 0 ? (
                 <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>No open tasks assigned right now.</p>
@@ -571,10 +611,16 @@ export function TeamAccessView() {
                         }}
                         className="text-left hover:underline min-w-0 truncate"
                       >
-                        <span className="font-mono-tabular font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
+                        <span className="tabular-nums font-semibold mr-1.5" style={{ color: 'var(--accent-text)' }}>{t.key}</span>
                         <span>{t.title}</span>
                       </button>
-                      <StatusBadge status={t.status} />
+                      <div className="flex items-center flex-wrap justify-end gap-1 shrink-0">
+                        {t.primaryOwnerId === selectedMember.id && <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>Owner</span>}
+                        {t.supporters.some(s => s.id === selectedMember.id) && <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>Support</span>}
+                        {t.status === 'review' && t.reviewerId === selectedMember.id && <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>Reviewer</span>}
+                        {t.status === 'qa' && t.qaOwnerId === selectedMember.id && <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>QA</span>}
+                        <StatusBadge status={t.status} />
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -654,10 +700,7 @@ export function TeamAccessView() {
                 onChange={(e) => setMemberRole(e.target.value as WorkspaceRole)}
                 className="cadence-input w-full text-xs"
               >
-                <option value="member">Member</option>
-                <option value="lead">Lead</option>
-                <option value="admin">Admin</option>
-                <option value="viewer">Viewer (read-only)</option>
+                {availableRoles.map(role => <option key={role} value={role}>{WORKSPACE_ROLE_LABELS[role]}</option>)}
               </select>
             </div>
             <div>
@@ -691,6 +734,8 @@ export function TeamAccessView() {
               ))}
             </select>
           </div>
+          <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>Admin includes Lead capabilities. Project responsibilities are separate and can include multiple or custom roles.</p>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={inviteNow} onChange={e => setInviteNow(e.target.checked)} /> Record invitation now (no email sent). You can invite later.</label>
           <div className="flex justify-end gap-2 pt-2" style={{ borderTop: '1px solid var(--border-default)' }}>
             <button type="button" onClick={() => setAddMemberOpen(false)} className="cadence-btn-secondary">
               Cancel

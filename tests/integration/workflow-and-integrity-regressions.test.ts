@@ -76,7 +76,9 @@ describe('workflow, phase, dependency, atomic RPC, and invitation integrity regr
     await expect(repo.transitionTask(task.id, 'in_progress', '', admin)).rejects.toMatchObject({ status: 400, code: 'NOTE_REQUIRED' });
     await expect(repo.updateTask(task.id, { primaryOwnerId: rev.id }, dev)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     await repo.transitionTask(task.id, 'in_progress', 'Owner confirmed work started', admin);
-    await repo.transitionTask(task.id, 'review', 'Ready for initial review', dev);
+    expect(proj.requireReviewEvidence).toBe(true);
+    await expect(repo.transitionTask(task.id, 'review', 'Ready for initial review', dev)).rejects.toMatchObject({code:'PREREQUISITE_MISSING'});
+    await repo.transitionTask(task.id, 'review', 'Ready for initial review', dev, {evidenceLink:{label:'Synthetic test evidence',url:'https://example.invalid/initial-review'}});
 
     // Self-review rejected
     await expect(repo.transitionTask(task.id, 'qa', '', dev)).rejects.toMatchObject({
@@ -171,7 +173,7 @@ describe('workflow, phase, dependency, atomic RPC, and invitation integrity regr
     ).rejects.toMatchObject({ status: 409, code: 'PHASE_INCOMPLETE' });
 
     // Complete Task B first: Phase B still cannot complete because prerequisite Phase A is incomplete
-    await repo.transitionTask(tB.id, 'review', 'Completed Task B changes', dev);
+    await repo.transitionTask(tB.id, 'review', 'Completed Task B changes', dev, {evidenceLink:{label:'Synthetic test evidence',url:'https://example.invalid/task-b'}});
     await repo.transitionTask(tB.id, 'qa', '', admin);
     await repo.transitionTask(tB.id, 'done', '', qa);
     await expect(
@@ -179,7 +181,7 @@ describe('workflow, phase, dependency, atomic RPC, and invitation integrity regr
     ).rejects.toMatchObject({ status: 409, code: 'PHASE_INCOMPLETE' });
 
     // Complete Task A -> Phase A & Phase B can complete -> Project can complete
-    await repo.transitionTask(tA.id, 'review', 'Completed Task A changes', dev);
+    await repo.transitionTask(tA.id, 'review', 'Completed Task A changes', dev, {evidenceLink:{label:'Synthetic test evidence',url:'https://example.invalid/task-a'}});
     await repo.transitionTask(tA.id, 'qa', '', admin);
     await repo.transitionTask(tA.id, 'done', '', qa);
 
@@ -280,6 +282,8 @@ describe('workflow, phase, dependency, atomic RPC, and invitation integrity regr
       p_target_date: null,
     });
 
+    vi.spyOn(repo,'listProjectRoleSlots').mockResolvedValue([{id:'slot-1', workspaceId:'w-1',projectId:'proj-1',name:'Backend',slug:'backend',description:'',displayOrder:0,isDefaultSlot:true,assignees:[],waitingTasks:[],taskCount:0,openTaskCount:0,createdAt:'2026-12-28T00:00:00Z',updatedAt:'2026-12-28T00:00:00Z'}]);
+    vi.spyOn(repo,'getMemberById').mockResolvedValue(makeActor({id:'m-2',workspaceRole:'member'}));
     await expect(repo.assignMemberToRoleSlot('proj-1', 'slot-1', 'm-2', admin)).rejects.toMatchObject({
       status: 503,
       code: 'MIGRATION_REQUIRED',

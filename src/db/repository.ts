@@ -126,6 +126,7 @@ export interface CreateTaskInput {
 }
 
 export interface UpdateTaskInput {
+  expectedUpdatedAt?: string;
   milestoneId?: string | null;
   phaseId?: string | null;
   responsibleRoleId?: string | null;

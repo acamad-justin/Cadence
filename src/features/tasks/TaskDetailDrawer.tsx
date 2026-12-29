@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 
 import { isEligibleProjectApprover } from '@/domain/permissions';
+import { getTaskSignoffs, type SignoffRecord } from '@/domain/task-signoffs';
+import { useRouter } from 'next/navigation';
 import { eligibleCoverageApprovers, formatApprovalCandidateLabel, pendingCoverageRequest } from '@/domain/task-coverage';
 import { formatEstimate, fromEstimatedHours, toEstimatedHours } from '@/domain/phases';
 import {
@@ -24,6 +26,7 @@ import { CheckIcon, ChevronDownIcon } from '@/components/ui/Icons';
 import { SlideOverDrawer } from '@/components/ui/SlideOverDrawer';
 import { ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { TaskExtensionRequests } from '@/features/tasks/TaskExtensionRequests';
+import { GitHubEvidenceStatus } from '@/features/integrations/GitHubEvidenceStatus';
 
 type DrawerTab = 'overview' | 'dependencies' | 'evidence' | 'history';
 
@@ -50,7 +53,31 @@ function getPrimaryLabel(status: TaskStatus, target: TaskStatus, fallback: strin
   return fallback;
 }
 
+function isVerificationDecision(status: TaskStatus, target: TaskStatus) {
+  return (status === 'review' && target === 'qa') || (status === 'qa' && target === 'done');
+}
+
+function SignoffSummary({ title, record, empty }: { title: string; record: SignoffRecord | null; empty: string }) {
+  return (
+    <div>
+      <p className="font-medium mb-1" style={{ color: 'var(--ink-primary)' }}>{title}</p>
+      {record ? (
+        <div className="space-y-1" style={{ color: 'var(--ink-secondary)' }}>
+          <p className="flex flex-wrap items-baseline gap-x-2">
+            <strong>{record.actorName}</strong>
+            <time dateTime={record.createdAt} title={new Date(record.createdAt).toLocaleString()} style={{ color: 'var(--ink-muted)' }}>
+              {new Date(record.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+            </time>
+          </p>
+          <p className="whitespace-pre-wrap wrap-break-word">{record.result || 'Decision recorded without a verification result (legacy record).'}</p>
+        </div>
+      ) : <p style={{ color: 'var(--ink-muted)' }}>{empty}</p>}
+    </div>
+  );
+}
+
 export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; onClose: () => void }) {
+  const router = useRouter();
   const { session, notifyDataChanged, openTask, openTaskFocusSection } = useSession();
   const actorId = session?.actor?.id ?? null;
 
@@ -61,6 +88,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [handoffComplete, setHandoffComplete] = useState(false);
   const [activeTab, setActiveTab] = useState<DrawerTab>('overview');
   const appliedFocus = useRef<string | null>(null);
 
@@ -92,6 +120,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     blockingKeys?: string[];
   } | null>(null);
   const [transitionNote, setTransitionNote] = useState('');
+  const [verificationDraft, setVerificationDraft] = useState({ key: '', checked: [false, false, false], note: '' });
   const [submissionSummary, setSubmissionSummary] = useState('');
   const [submitLinkLabel, setSubmitLinkLabel] = useState('');
   const [submitLinkUrl, setSubmitLinkUrl] = useState('');
@@ -289,7 +318,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     () => task ? eligibleCoverageApprovers(task, task.reviewerId ?? quickReviewerId) : [],
     [task, quickReviewerId]
   );
-  const runAction = async (fn: () => Promise<unknown>, successMessage: string) => {
+  const runAction = async (fn: () => Promise<unknown>, successMessage: string, handoff = false) => {
     setBusy(true);
     setActionError(null);
     setActionSuccess(null);
@@ -298,6 +327,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
       await load();
       notifyDataChanged();
       setActionSuccess(successMessage);
+      setHandoffComplete(handoff);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Action failed.');
     } finally {
@@ -336,9 +366,12 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
 
   const handleTransitionClick = (opt: TaskDetail['allowedTransitions'][number]) => {
     setMoreMenuOpen(false);
-    const label = getPrimaryLabel(task!.status, opt.targetStatus, opt.label);
+    if (!task || !opt.permitted) return;
+    const verificationDecision = isVerificationDecision(task.status, opt.targetStatus);
+    if (verificationDecision && !verificationReady) return;
+    const label = getPrimaryLabel(task.status, opt.targetStatus, opt.label);
     const needsPrompt = Boolean(
-      opt.requiresNote || opt.isDependencyOverride || opt.requiresSubmissionSummary
+      !verificationDecision && (opt.requiresNote || opt.isDependencyOverride || opt.requiresSubmissionSummary)
     );
     if (needsPrompt) {
       setPendingReasonTransition({
@@ -359,9 +392,9 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
     void runAction(async () => {
       await apiRequest(`/api/tasks/${task.id}/transition`, {
         method: 'POST',
-        body: JSON.stringify({ targetStatus: opt.targetStatus, note: '' }),
+        body: JSON.stringify({ targetStatus: opt.targetStatus, note: verificationDecision ? 'Verification: ' + verification.note.trim() : '' }),
       });
-    }, `Moved task to ${TASK_STATUS_LABELS[opt.targetStatus]}.`);
+    }, `Moved task to ${TASK_STATUS_LABELS[opt.targetStatus]}.`, verificationDecision);
   };
 
   const handleConfirmReasonTransition = (e: FormEvent) => {
@@ -390,7 +423,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
       setSubmitLinkLabel('');
       setSubmitLinkUrl('');
       setOverrideConfirmed(false);
-    }, `Moved task to ${TASK_STATUS_LABELS[targetStatus]}.`);
+    }, `Moved task to ${TASK_STATUS_LABELS[targetStatus]}.`, targetStatus === 'review' && Boolean(requiresSubmissionSummary));
   };
 
   const handleRequestCoverage = (e: FormEvent) => {
@@ -525,7 +558,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
 
   const memberOptionLabel = (member: WorkspaceMember) => {
     const projectMember = task?.projectMembers.find(candidate => candidate.id === member.id);
-    return formatApprovalCandidateLabel(member.displayName, projectMember?.projectRole, projectMember?.roleSlotNames ?? []);
+    return formatApprovalCandidateLabel(member.displayName, projectMember?.projectRole, projectMember?.roleSlotNames ?? [], projectMember?.title ?? member.title);
   };
 
   const candidatePrereqs = task
@@ -545,7 +578,21 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
   const waitingMessage = task?.status === 'review' ? `Waiting for ${waitingFor?.displayName} to review` : task?.status === 'qa' ? `Waiting for ${waitingFor?.displayName} to verify QA` : task?.status === 'in_progress' ? `Waiting for ${waitingFor?.displayName} to submit for review` : `Waiting for ${waitingFor?.displayName} to start`;
 
   const openBlockingDeps = task ? task.dependencies.filter((d) => d.status !== 'done') : [];
-  const latestSubmission = task?.checkins.find((checkin) => checkin.nextAction === 'Review submitted work.') ?? null;
+  const signoffs = task ? getTaskSignoffs(task) : null;
+  const historyEvents = task ? Array.from(new Map([...task.activity, ...(task.workflowActivity ?? [])].map((event) => [event.id, event])).values()).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)) : [];
+  const latestSubmission = signoffs?.submission ?? null;
+  const verificationKey = JSON.stringify([task?.id, task?.status, task?.updatedAt, task?.acceptanceCriteria, latestSubmission?.id, task?.links.map((link) => [link.id, link.url])]);
+  const verification = verificationDraft.key === verificationKey
+    ? verificationDraft
+    : { key: verificationKey, checked: [false, false, false], note: '' };
+  const verificationReady = verification.checked.every(Boolean) && verification.note.trim().length >= 4 &&
+    (!task?.projectRequireReviewEvidence || Boolean(task.links.length));
+  const canVerify = Boolean(task && primaryTransitions.some((opt) => opt.permitted && isVerificationDecision(task.status, opt.targetStatus)));
+  const verificationLabels = [
+    task?.acceptanceCriteria ? 'I checked the work against its acceptance criteria.' : 'I checked the task description; no acceptance criteria are specified.',
+    task?.links.length ? 'I inspected the submission and linked evidence.' : 'I verified the work directly; there are no evidence links.',
+    task?.status === 'qa' ? 'I ran the applicable acceptance checks and confirmed the results.' : 'I independently reviewed the implementation and found no changes required.',
+  ];
   const missingAnyGate = Boolean(task && task.status !== 'done' && (!task.reviewerId || !task.qaOwnerId));
   const coverageRequest = task ? pendingCoverageRequest(task) : null;
   const missingOwnerPrerequisite =
@@ -597,6 +644,12 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
               }}
             >
               {actionSuccess}
+              {handoffComplete ? (
+                <button type="button" onClick={() => { onClose(); router.push('/my-work'); router.refresh(); }}
+                  className="cadence-btn-secondary text-xs mt-2 block">
+                  Return to My Work
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -616,7 +669,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold">Blocked</h3>
-                  <span className="text-[11px] font-mono-tabular">
+                  <span className="text-[11px] tabular-nums">
                     Owner: {task.blockerOwner?.displayName ?? 'Unassigned'}
                   </span>
                 </div>
@@ -659,7 +712,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                       <button
                         type="button"
                         onClick={() => openTask(dep.taskId)}
-                        className="font-mono-tabular font-semibold underline"
+                        className="tabular-nums font-semibold underline"
                         style={{ color: 'var(--accent-text)' }}
                       >
                         {dep.key}
@@ -756,7 +809,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                             >
                               <option value="">Choose reviewer...</option>
                               {eligibleReviewersForQuickAssign.map((member) => (
-                                <option key={member.id} value={member.id}>{formatApprovalCandidateLabel(member.displayName, member.projectRole, member.roleSlotNames)}</option>
+                                <option key={member.id} value={member.id}>{formatApprovalCandidateLabel(member.displayName, member.projectRole, member.roleSlotNames, member.title)}</option>
                               ))}
                             </select>
                             {eligibleReviewersForQuickAssign.length === 0 ? (
@@ -784,7 +837,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                             >
                               <option value="">Choose QA owner...</option>
                               {eligibleQaForQuickAssign.map((member) => (
-                                <option key={member.id} value={member.id}>{formatApprovalCandidateLabel(member.displayName, member.projectRole, member.roleSlotNames)}</option>
+                                <option key={member.id} value={member.id}>{formatApprovalCandidateLabel(member.displayName, member.projectRole, member.roleSlotNames, member.title)}</option>
                               ))}
                             </select>
                             {eligibleQaForQuickAssign.length === 0 ? (
@@ -832,6 +885,76 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                 )}
               </section>
             ) : null}
+            {(task.status === 'review' || task.status === 'qa') ? (
+              <section className="space-y-3 text-xs p-3 rounded" style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-default)' }}>
+                <h4 className="font-semibold text-sm" style={{ color: 'var(--ink-primary)' }}>
+                  {task.status === 'qa' ? 'QA verification' : 'Review submission'}
+                </h4>
+                <div>
+                  <p className="font-medium mb-1" style={{ color: 'var(--ink-primary)' }}>Acceptance criteria</p>
+                  <p className="whitespace-pre-wrap wrap-break-word" style={{ color: 'var(--ink-secondary)' }}>
+                    {task.acceptanceCriteria || 'No acceptance criteria recorded.'}
+                  </p>
+                </div>
+                <SignoffSummary title="Developer submission" record={latestSubmission} empty="No submission recorded for this cycle." />
+                {task.status === 'qa' ? (
+                  <SignoffSummary title="Reviewer verification" record={signoffs?.review ?? null}
+                    empty="No reviewer approval recorded for this cycle. A previous approval does not establish a current sign-off." />
+                ) : null}
+                {Boolean(signoffs?.historicalDecisionCount) ? (
+                  <button type="button" className="underline text-xs" style={{ color: 'var(--accent-text)' }}
+                    onClick={() => setActiveTab('history')}>Previous-cycle decisions are available in History</button>
+                ) : null}
+                <div>
+                  <p className="font-medium mb-1" style={{ color: 'var(--ink-primary)' }}>Evidence ({task.links.length})</p>
+                  {task.links.length ? (
+                    <ul className="space-y-1">
+                      {task.links.map((link) => (
+                        <li key={link.id}>
+                          <a href={link.url} target="_blank" rel="noreferrer" className="underline font-medium wrap-break-word" style={{ color: 'var(--accent-text)' }}>{link.label}</a>
+                          <span className="ml-1.5" style={{ color: 'var(--ink-muted)' }}>({EVIDENCE_KIND_LABELS[link.kind]})</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : <p style={{ color: task.projectRequireReviewEvidence ? 'var(--status-warn-text)' : 'var(--ink-muted)' }}>
+                    {task.projectRequireReviewEvidence ? 'Evidence is required by this project. Attach evidence before approving.' : 'No evidence attached. This project allows direct verification.'}
+                  </p>}
+                </div>
+                <GitHubEvidenceStatus taskId={task.id} links={task.links} />
+                {canVerify ? (
+                  <fieldset className="space-y-2 pt-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+                    <legend className="font-semibold pr-2" style={{ color: 'var(--ink-primary)' }}>Verification checklist</legend>
+                    {verificationLabels.map((label, index) => (
+                      <label key={index} className="flex items-start gap-2 cursor-pointer leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                        <input type="checkbox" className="mt-0.5 shrink-0" checked={verification.checked[index]} disabled={busy}
+                          onChange={(event) => setVerificationDraft({ ...verification, checked: verification.checked.map((value, i) => i === index ? event.target.checked : value) })} />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                    <label className="block font-medium" style={{ color: 'var(--ink-primary)' }}>
+                      Verification result (required)
+                      <textarea rows={2} maxLength={380} className="cadence-input w-full mt-1 text-sm" value={verification.note} disabled={busy}
+                        onChange={(event) => setVerificationDraft({ ...verification, note: event.target.value })}
+                        placeholder={task.status === 'qa' ? 'What did you test? What was the result?' : 'What did you review? What was the result?'} />
+                    </label>
+                    <p style={{ color: 'var(--ink-muted)' }}>Check every item and record your result to approve. You can request changes or reject without completing this checklist.</p>
+                  </fieldset>
+                ) : null}
+              </section>
+            ) : null}
+            {task.status === 'done' ? (
+              <section className="space-y-3 text-xs p-3 rounded" style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-default)' }}>
+                <h4 className="font-semibold text-sm" style={{ color: 'var(--ink-primary)' }}>Current completion sign-offs</h4>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <SignoffSummary title="Reviewer approval" record={signoffs?.review ?? null} empty="No approval recorded for this completion cycle." />
+                  <SignoffSummary title="QA passed" record={signoffs?.qa ?? null} empty="No QA decision recorded for this completion cycle." />
+                </div>
+                {Boolean(signoffs?.historicalDecisionCount) ? (
+                  <button type="button" className="underline text-xs" style={{ color: 'var(--accent-text)' }}
+                    onClick={() => setActiveTab('history')}>View previous-cycle decisions in History</button>
+                ) : null}
+              </section>
+            ) : null}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
                 {task.status === 'done' ? (
@@ -848,7 +971,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                         <button
                           key={opt.targetStatus}
                           type="button"
-                          disabled={busy}
+                          disabled={busy || (isVerificationDecision(task.status, opt.targetStatus) && !verificationReady)}
                           onClick={() => handleTransitionClick(opt)}
                           className={opt.requiresNote && !opt.isDependencyOverride && !opt.requiresSubmissionSummary ? 'cadence-btn-danger text-xs' : 'cadence-btn-primary text-xs'}
                         >
@@ -1047,37 +1170,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                 </div>
               </form>
             ) : null}
-                    {(task.status === 'review' || task.status === 'qa') ? (
-            <section className="pt-3 space-y-2 text-xs" style={{ borderTop: '1px solid var(--border-default)' }}>
-              <h4 className="font-semibold" style={{ color: 'var(--ink-primary)' }}>
-                Submission &amp; evidence for {task.status === 'qa' ? 'QA' : 'review'}
-              </h4>
-              {latestSubmission ? (
-                <p className="wrap-break-word" style={{ color: 'var(--ink-secondary)' }}>
-                  <strong style={{ color: 'var(--ink-primary)' }}>{latestSubmission.authorName}:</strong> {latestSubmission.summary}
-                </p>
-              ) : (
-                <p style={{ color: 'var(--ink-muted)' }}>No submission update recorded.</p>
-              )}
-              {task.links.length > 0 ? (
-                <ul className="space-y-1">
-                  {task.links.slice(0, 3).map((link) => (
-                    <li key={link.id}>
-                      <a href={link.url} target="_blank" rel="noreferrer" className="underline font-medium wrap-break-word" style={{ color: 'var(--accent-text)' }}>{link.label}</a>
-                      <span className="ml-1.5" style={{ color: 'var(--ink-muted)' }}>({EVIDENCE_KIND_LABELS[link.kind]})</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p style={{ color: 'var(--ink-muted)' }}>No evidence links attached.</p>
-              )}
-              {task.links.length > 3 ? (
-                <button type="button" onClick={() => setActiveTab('evidence')} className="text-xs underline font-medium cadence-tap-target" style={{ color: 'var(--accent-text)' }}>
-                  View all {task.links.length} evidence links
-                </button>
-              ) : null}
-            </section>
-          ) : null}
+
           </section>
 
           {/* Drawer Tabs */}
@@ -1087,7 +1180,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                 ['overview', 'Overview'],
                 ['dependencies', `Dependencies (${task.dependencies.length + task.dependents.length})`],
                 ['evidence', `Evidence (${task.links.length})`],
-                ['history', `Updates & History (${task.checkins.length + task.activity.length})`],
+                ['history', `Updates & History (${task.checkins.length + historyEvents.length})`],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -1335,7 +1428,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                       >
                         <option value="">Unassigned</option>
                         {eligibleReviewersForEdit.map((pm) => (
-                          <option key={pm.id} value={pm.id}>{formatApprovalCandidateLabel(pm.displayName, pm.projectRole, pm.roleSlotNames)}</option>
+                          <option key={pm.id} value={pm.id}>{formatApprovalCandidateLabel(pm.displayName, pm.projectRole, pm.roleSlotNames, pm.title)}</option>
                         ))}
                       </select>
                     </div>
@@ -1360,7 +1453,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                       >
                         <option value="">Unassigned</option>
                         {eligibleQaForEdit.map((pm) => (
-                          <option key={pm.id} value={pm.id}>{formatApprovalCandidateLabel(pm.displayName, pm.projectRole, pm.roleSlotNames)}</option>
+                          <option key={pm.id} value={pm.id}>{formatApprovalCandidateLabel(pm.displayName, pm.projectRole, pm.roleSlotNames, pm.title)}</option>
                         ))}
                       </select>
                     </div>
@@ -1428,11 +1521,11 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                     </div>
                     <div>
                       <p style={{ color: 'var(--ink-muted)' }}>Due Date</p>
-                      <p className="font-mono-tabular font-medium mt-0.5">{formatShortDate(task.dueDate)}</p>
+                      <p className="tabular-nums font-medium mt-0.5">{formatShortDate(task.dueDate)}</p>
                     </div>
                     <div>
                       <p style={{ color: 'var(--ink-muted)' }}>Estimate</p>
-                      <p className="font-mono-tabular font-medium mt-0.5" style={{ color: task.estimatedHours === null ? 'var(--ink-muted)' : 'var(--ink-primary)' }}>
+                      <p className="tabular-nums font-medium mt-0.5" style={{ color: task.estimatedHours === null ? 'var(--ink-muted)' : 'var(--ink-primary)' }}>
                         {formatEstimate(task.estimatedHours, task.estimateUnit)}
                       </p>
                     </div>
@@ -1463,7 +1556,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                     onChanged={async () => { await load(); notifyDataChanged(); }}
                   />
 
-                  <p className="text-[11px] font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                  <p className="text-[11px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                     In current stage for {task.ageDays}d · Updated {formatRelativeTime(task.updatedAt)}
                   </p>
                 </>
@@ -1484,7 +1577,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                     {task.dependencies.map((dep) => (
                       <li key={dep.taskId} className="flex items-center justify-between gap-2 p-2.5 rounded text-xs" style={{ border: '1px solid var(--border-default)' }}>
                         <div className="min-w-0">
-                          <button type="button" onClick={() => openTask(dep.taskId)} className="font-mono-tabular font-semibold underline" style={{ color: 'var(--accent-text)' }}>
+                          <button type="button" onClick={() => openTask(dep.taskId)} className="tabular-nums font-semibold underline" style={{ color: 'var(--accent-text)' }}>
                             {dep.key}
                           </button>{' '}
                           <span>{dep.title}</span>
@@ -1545,7 +1638,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                   <ul className="space-y-2">
                     {task.dependents.map((dep) => (
                       <li key={dep.taskId} className="p-2.5 rounded text-xs" style={{ border: '1px solid var(--border-default)' }}>
-                        <button type="button" onClick={() => openTask(dep.taskId)} className="font-mono-tabular font-semibold underline" style={{ color: 'var(--accent-text)' }}>
+                        <button type="button" onClick={() => openTask(dep.taskId)} className="tabular-nums font-semibold underline" style={{ color: 'var(--accent-text)' }}>
                           {dep.key}
                         </button>{' '}
                         <span>{dep.title}</span>
@@ -1562,8 +1655,9 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
 
           {activeTab === 'evidence' ? (
             <div className="space-y-4">
+              {task.status !== 'review' && task.status !== 'qa' ? <GitHubEvidenceStatus taskId={task.id} links={task.links} /> : null}
               <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                Attach links to GitHub PRs/Issues, Figma frames, Google Docs/Drive, or other references. Live external sync is planned for a later release.
+                Attach links to GitHub PRs/Issues, Figma frames, Google Docs/Drive, or other references.
               </p>
 
               {task.links.length === 0 ? (
@@ -1688,7 +1782,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
                       <li key={c.id} className="p-3 rounded text-xs space-y-1" style={{ border: '1px solid var(--border-default)' }}>
                         <div className="flex justify-between gap-2">
                           <span className="font-semibold">{c.authorName}</span>
-                          <span className="font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                          <span className="tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                             {formatRelativeTime(c.createdAt)}
                           </span>
                         </div>
@@ -1707,14 +1801,14 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
 
               <div>
                 <h3 className="text-xs font-semibold mb-2" style={{ color: 'var(--ink-secondary)' }}>
-                  Activity History ({task.activity.length})
+                  Activity History ({historyEvents.length})
                 </h3>
                 <ul className="space-y-1.5">
-                  {task.activity.map((a) => (
+                  {historyEvents.map((a) => (
                     <li key={a.id} className="text-xs py-2" style={{ borderBottom: '1px solid var(--border-default)' }}>
                       <div className="flex justify-between gap-2">
                         <span className="font-medium">{a.actorName}</span>
-                        <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="tabular-nums text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                           {formatRelativeTime(a.createdAt)}
                         </span>
                       </div>

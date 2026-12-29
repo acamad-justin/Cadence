@@ -81,7 +81,7 @@ export const PROJECT_LIFECYCLE_LABELS: Record<ProjectLifecycleStage, string> = {
 export const PROJECT_SETUP_STEPS: ReadonlyArray<{ id: ProjectSetupStep; number: string; label: string }> = [
   { id: 'details', number: '01', label: 'Project details' },
   { id: 'responsibilities', number: '02', label: 'Responsibilities' },
-  { id: 'phases', number: '03', label: 'Phases' },
+  { id: 'phases', number: '03', label: 'Phases (optional)' },
   { id: 'tasks', number: '04', label: 'Tasks & assignments' },
   { id: 'readiness', number: '05', label: 'Readiness check' },
   { id: 'launch', number: '06', label: 'Launch project' },
@@ -488,6 +488,8 @@ export interface TaskDetail extends TaskListItem {
   links: TaskLink[];
   checkins: TaskCheckin[];
   activity: ActivityEvent[];
+  /** Recent transition events, independent from the general activity feed. */
+  workflowActivity?: ActivityEvent[];
   projectRequireReviewEvidence: boolean;
   projectMembers: Array<{
     id: string;
@@ -672,6 +674,10 @@ export interface MyWorkData {
     createdAt: string;
   }>;
   myPendingExtensionTaskIds: string[];
+  /** Open tasks visible to this actor, used to follow actual prerequisite links. */
+  dependencyContext?: TaskListItem[];
+  /** Recent completed work this actor participated in. */
+  recentCompletedTasks?: TaskListItem[];
   recentCheckins: Array<TaskCheckin & { taskKey: string; taskTitle: string }>;
 }
 
@@ -804,5 +810,6 @@ export interface SessionPayload {
   actor: WorkspaceMember | null;
   demoActors: Array<Pick<WorkspaceMember, 'id' | 'displayName' | 'title' | 'workspaceRole' | 'email'>>;
   projectRoles: Record<string, ProjectRole>;
+  projectRoleNames?: Record<string, string[]>;
   setupMessage: string | null;
 }

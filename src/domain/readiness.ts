@@ -1,3 +1,4 @@
+import { isDeliveryRoleStaffed, isObserverRoleSlot } from './role-staffing';
 import type {
   DashboardSignal,
   Project,
@@ -36,6 +37,21 @@ export function isProjectSetupStepComplete(
   }
 }
 
+export function roleReadinessBreakdown(slots: readonly ProjectRoleSlot[]) {
+  const staffed = slots.filter(isDeliveryRoleStaffed);
+  const incomplete = slots.filter(slot => !isDeliveryRoleStaffed(slot) && slot.openTaskCount > 0);
+  const optional = slots.filter(slot => !isDeliveryRoleStaffed(slot) && slot.openTaskCount === 0 && !isObserverRoleSlot(slot));
+  const observers = slots.filter(slot => isObserverRoleSlot(slot) && slot.openTaskCount === 0);
+  return { configured: slots.length, staffed, incomplete, optional, observers };
+}
+
+export function conflictingApprovalTask(task: Pick<TaskListItem, 'status' | 'primaryOwnerId' | 'reviewerId' | 'qaOwnerId'>) {
+  return task.status !== 'done' && (
+    (Boolean(task.primaryOwnerId) && (task.primaryOwnerId === task.reviewerId || task.primaryOwnerId === task.qaOwnerId)) ||
+    (Boolean(task.reviewerId) && task.reviewerId === task.qaOwnerId)
+  );
+}
+
 export function buildProjectReadiness(
   project: Pick<Project, 'id' | 'name' | 'summary'>,
   phases: ProjectPhaseSummary[],
@@ -68,13 +84,13 @@ export function buildProjectReadiness(
     href: `/projects/${project.id}/setup?step=details`,
   });
 
-  // Required 2: Roadmap (phases and at least one task)
+  // Required 2: Roadmap (at least one task; phases are optional)
   const roadmapMet = tasks.length > 0;
   const roadmapDetail =
     tasks.length === 0
       ? phases.length > 0
         ? `${phases.length} phase(s) defined, but no tasks planned yet.`
-        : 'Add at least one phase and task before launch.'
+        : 'Add at least one task before launch. Phases are optional.'
       : phases.length > 0
         ? `${phases.length} phase(s) and ${tasks.length} task(s) planned.`
         : `${tasks.length} task(s) planned. Consider grouping them into phases.`;
@@ -84,20 +100,21 @@ export function buildProjectReadiness(
     met: roadmapMet,
     required: true,
     detail: roadmapDetail,
-    actionLabel: phases.length === 0 ? 'Plan phases' : 'Add tasks',
-    href: phases.length === 0 ? `/projects/${project.id}/setup?step=phases` : `/projects/${project.id}/setup?step=tasks`,
+    actionLabel: 'Add tasks',
+    href: `/projects/${project.id}/setup?step=tasks`,
   });
 
   // Required 3: Responsibilities staffed
-  const filledSlots = roleSlots.filter((s) => s.assignees.length > 0);
-  const vacantWithTasks = roleSlots.filter((s) => s.assignees.length === 0 && s.openTaskCount > 0);
+  const roleBreakdown = roleReadinessBreakdown(roleSlots);
+  const filledSlots = roleBreakdown.staffed;
+  const vacantWithTasks = roleBreakdown.incomplete;
   const staffingMet = filledSlots.length > 0 && vacantWithTasks.length === 0;
   const staffingDetail =
     vacantWithTasks.length > 0
-      ? `${vacantWithTasks[0]!.name} role has ${vacantWithTasks[0]!.openTaskCount} waiting task(s) and no assignee.`
+      ? `${vacantWithTasks[0]!.name} role has ${vacantWithTasks[0]!.openTaskCount} open task(s) without eligible delivery staffing.`
       : filledSlots.length === 0
-        ? 'Assign at least one teammate to a project role.'
-        : `${filledSlots.length} of ${roleSlots.length} role(s) staffed.`;
+        ? 'Assign at least one non-viewer teammate to a delivery role.'
+        : `${roleBreakdown.configured} roles configured · ${filledSlots.length} staffed · ${roleBreakdown.optional.length} optional unstaffed${roleBreakdown.observers.length ? ` · ${roleBreakdown.observers.length} observer` : ''}. No required role is vacant.`;
   checks.push({
     id: 'staffing',
     label: 'Roles staffed',
@@ -126,16 +143,13 @@ export function buildProjectReadiness(
           ? `${unownedCount} open task${unownedCount === 1 ? '' : 's'} still need${unownedCount === 1 ? 's' : ''} an owner.`
           : 'All open tasks have an assigned primary owner.',
     actionLabel: 'Assign owners',
-    href: `/projects/${project.id}?tab=roadmap`,
+    href: `/projects/${project.id}?tab=roadmap&assign=owners`,
   });
 
   // Required 5: Independent Review & QA coverage on open tasks
   const missingReviewerCount = openTasks.filter((t) => !t.reviewerId).length;
   const missingQaCount = openTasks.filter((t) => !t.qaOwnerId).length;
-  const conflictingGateCount = openTasks.filter((t) =>
-    (Boolean(t.primaryOwnerId) && (t.primaryOwnerId === t.reviewerId || t.primaryOwnerId === t.qaOwnerId)) ||
-    (Boolean(t.reviewerId) && t.reviewerId === t.qaOwnerId)
-  ).length;
+  const conflictingGateCount = openTasks.filter(conflictingApprovalTask).length;
   const gatesMet = tasks.length > 0 && missingReviewerCount === 0 && missingQaCount === 0 && conflictingGateCount === 0;
   let gatesDetail: string;
   if (tasks.length === 0) {
@@ -157,8 +171,8 @@ export function buildProjectReadiness(
     met: gatesMet,
     required: true,
     detail: gatesDetail,
-    actionLabel: 'Open tasks',
-    href: `/projects/${project.id}?tab=tasks`,
+    actionLabel: 'Assign approval coverage',
+    href: `/projects/${project.id}?tab=tasks&assign=coverage`,
   });
 
   // Advisory 1: Acceptance criteria
@@ -281,7 +295,7 @@ export function buildDashboardSignals(
     let coveredUnownedCount = 0;
     for (const slot of slots) {
       const waitingCount = slot.waitingTasks ? slot.waitingTasks.length : slot.openTaskCount;
-      if (slot.assignees.length === 0 && waitingCount > 0) {
+      if (!isDeliveryRoleStaffed(slot) && slot.openTaskCount > 0) {
         hasProjectVacantRoleSignal = true;
         coveredUnownedCount += waitingCount;
         signals.push({
@@ -294,8 +308,8 @@ export function buildDashboardSignals(
           taskId: null,
           phaseId: null,
           roleSlotId: slot.id,
-          count: waitingCount,
-          message: `${slot.name} role vacant on ${project.name}: ${waitingCount} waiting task${waitingCount === 1 ? '' : 's'}.`,
+          count: slot.openTaskCount,
+          message: `${slot.name} role lacks eligible delivery staffing on ${project.name}: ${slot.openTaskCount} open task${slot.openTaskCount === 1 ? '' : 's'}.`,
           actionLabel: 'Assign role',
           href: `/projects/${project.id}?tab=responsibilities&role=${slot.id}`,
           actionableForActor: actorCanManage,
@@ -320,7 +334,7 @@ export function buildDashboardSignals(
         count: remainingUnowned,
         message: `${project.name}: ${remainingUnowned} task${remainingUnowned === 1 ? '' : 's'} need${remainingUnowned === 1 ? 's' : ''} an owner before work can start.`,
         actionLabel: 'Assign owners',
-        href: `/projects/${project.id}?tab=roadmap`,
+        href: `/projects/${project.id}?tab=roadmap&assign=owners`,
         actionableForActor: actorCanManage,
       });
     }

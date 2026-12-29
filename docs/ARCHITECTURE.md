@@ -14,11 +14,12 @@
 ## 2. Separation of Workspace Access vs Dynamic Project Roles
 
 Workspace permissions govern account security and administration:
-- `admin` / `lead`: create projects, manage invitations, manage all projects, override task reviews/QA, edit team availability.
+- `admin`: includes Lead capabilities; exclusively manages Admin/Lead invitations and privileged planning profiles.
+- `lead`: creates and manages projects, invites Members/Viewers, and manages delivery. Neither role can bypass independent Review or QA decisions.
 - `member`: mutate tasks inside projects where they hold a project membership; act on assigned review/QA gates; edit their own availability.
 - `viewer`: strictly read-only across all endpoints and RLS policies, even if listed as a project stakeholder.
 
-Project roles are assigned per `(project_id, member_id)` and can differ across projects:
+Project responsibilities are assigned through multiple role slots per teammate; legacy primary project roles remain compatible. Workspace access and ownership are separate from delivery roles. Viewers can join observer slots but never staff delivery roles:
 - Primary responsibilities: `project_lead`, `backend`, `frontend`, `database`, `qa`, `designer`, `flexible`
 - Legacy roles kept backward-compatible: `developer`, `intern`, `qa_lead`, `reviewer`, `stakeholder`
 
@@ -81,6 +82,10 @@ Apply migrations in order on Supabase SQL Editor or CLI when approved:
 12. `202612290012_atomic_review_evidence.sql`
 13. `202612290013_launch_readiness.sql`
 14. `202612290014_import_role_owners.sql`
+15. `202612290015_privileged_invitations.sql`
+16. `202612290016_eligible_role_staffing.sql`
+17. `202612290017_review_evidence_default.sql`
+18. `202612290018_inbox_read_receipts.sql`
 
 ### Dependency preflight for existing workspaces
 

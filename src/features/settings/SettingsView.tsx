@@ -9,6 +9,8 @@ import {
   type WorkspaceRole,
 } from '@/domain/types';
 import type { IntegrationAdapterDescriptor } from '@/integrations/types';
+import { allowedWorkspaceRoles, canManageWorkspaceRole } from '@/domain/permissions';
+import { IntegrationControls } from '@/features/integrations/IntegrationControls';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { ErrorState, LoadingState } from '@/components/ui/StateViews';
@@ -54,6 +56,8 @@ export function SettingsView() {
 
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<WorkspaceRole>('member');
+  const roleChoices = session?.actor ? allowedWorkspaceRoles(session.actor) : [];
+  const effectiveInviteRole = roleChoices.includes(inviteRole) ? inviteRole : 'member';
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [inviteSuccess, setInviteSuccess] = useState<string | null>(null);
@@ -124,10 +128,10 @@ export function SettingsView() {
     try {
       await apiRequest('/api/workspace/invitations', {
         method: 'POST',
-        body: JSON.stringify({ email: inviteEmail, workspaceRole: inviteRole }),
+        body: JSON.stringify({ email: inviteEmail, workspaceRole: effectiveInviteRole }),
       });
       setInviteSuccess(
-        `Invitation recorded for ${inviteEmail} (${WORKSPACE_ROLE_LABELS[inviteRole]}). No email was sent automatically because no mail provider is connected. Share the sign-in link with this person directly.`
+        `Invitation recorded for ${inviteEmail} (${WORKSPACE_ROLE_LABELS[effectiveInviteRole]}). No email was sent automatically because no mail provider is connected. Share the sign-in link with this person directly.`
       );
       setInviteEmail('');
       notifyDataChanged();
@@ -182,7 +186,7 @@ export function SettingsView() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+        <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
           Settings
         </h1>
         <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
@@ -248,13 +252,13 @@ export function SettingsView() {
             <div>
               <h2 className="text-sm font-semibold">Workspace Permissions</h2>
               <p className="text-xs mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
-                Workspace access is separate from project responsibilities (Backend, Frontend, Database, QA, Designer, Flexible, Project Lead).
+                Admin includes Lead capabilities; one person can hold many project roles. Workspace ownership and job titles are separate from access permissions.
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
               {[
-                ['Admin', 'Full workspace access, projects, members, invitations, and settings.'],
-                ['Lead', 'Creates projects, manages teams, oversees health, and issues invitations.'],
+                ['Admin', 'Full workspace access, including Lead capabilities. Only Admins can grant or revoke Admin and Lead access.'],
+                ['Lead', 'Creates projects, manages delivery and invites Members or Viewers. Cannot grant elevated access.'],
                 ['Member', 'Works on assigned projects, updates tasks, and handles assigned reviews or QA.'],
                 ['Viewer', 'Read-only access to project health, risks, and progress. Cannot mutate data.'],
               ].map(([role, desc]) => (
@@ -270,7 +274,7 @@ export function SettingsView() {
             <div>
               <h2 className="text-sm font-semibold">Invitations</h2>
               <p className="text-xs mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
-                Only Admins and Leads can record or revoke invitations. Recording an invitation does <strong>not</strong> send an email automatically because no outbound mail provider is configured in this app. Share the sign-in instructions below so the teammate can verify their email and join.
+                Admins can manage invitations at all access levels. Leads can manage Member and Viewer invitations only. Recording an invitation does <strong>not</strong> send an email automatically because no outbound mail provider is configured in this app. Share the sign-in instructions below so the teammate can verify their email and join.
               </p>
             </div>
 
@@ -312,14 +316,11 @@ export function SettingsView() {
                     </label>
                     <select
                       id="inv-role"
-                      value={inviteRole}
+                      value={effectiveInviteRole}
                       onChange={(e) => setInviteRole(e.target.value as WorkspaceRole)}
                       className="cadence-input text-xs"
                     >
-                      <option value="member">Member</option>
-                      <option value="viewer">Viewer (read-only)</option>
-                      <option value="lead">Lead</option>
-                      <option value="admin">Admin</option>
+                      {roleChoices.map((role) => <option key={role} value={role}>{WORKSPACE_ROLE_LABELS[role]}{role === 'viewer' ? ' (read-only)' : ''}</option>)}
                     </select>
                   </div>
                   <button type="submit" disabled={inviteBusy} className="cadence-btn-primary text-xs">
@@ -347,15 +348,15 @@ export function SettingsView() {
                       <tbody>
                         {data.invitations.map((inv) => (
                           <tr key={inv.id}>
-                            <td className="font-mono-tabular text-xs">{inv.email}</td>
+                            <td className="tabular-nums text-xs">{inv.email}</td>
                             <td className="text-xs">{WORKSPACE_ROLE_LABELS[inv.workspaceRole]}</td>
                             <td className="text-xs">
                               {inv.status === 'pending' ? 'Pending (no email sent)' : inv.status === 'accepted' ? 'Accepted' : 'Revoked'}
                             </td>
                             <td className="text-xs" style={{ color: 'var(--ink-secondary)' }}>{inv.invitedByName}</td>
-                            <td className="font-mono-tabular text-xs">{formatShortDate(inv.createdAt)}</td>
+                            <td className="tabular-nums text-xs">{formatShortDate(inv.createdAt)}</td>
                             <td className="text-right">
-                              {inv.status === 'pending' ? (
+                              {inv.status === 'pending' && session?.actor && canManageWorkspaceRole(session.actor, inv.workspaceRole) ? (
                                 <div className="inline-flex items-center gap-1.5">
                                   <button type="button" onClick={() => void handleCopyInviteInstructions(inv.email)} className="cadence-btn-secondary text-xs py-1 min-h-8.5">
                                     Copy link
@@ -386,11 +387,12 @@ export function SettingsView() {
           <div>
             <h2 className="text-sm font-semibold">Integrations</h2>
             <p className="text-xs mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
-              Currently Cadence supports manual linked evidence (GitHub PRs/Issues, Figma, Google Docs/Drive, and URLs). No external sync connections are active yet.
+              Cadence supports linked evidence, optional workspace-bound GitHub checks, and explicit Slack or Discord digest delivery. Other integrations remain planned.
             </p>
           </div>
+          <IntegrationControls />
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {data.integrations.map((adapter) => (
+            {data.integrations.filter(adapter => adapter.id !== 'github' && adapter.id !== 'discord_slack').map((adapter) => (
               <div key={adapter.id} className="cadence-surface p-4 space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="text-sm font-semibold">{adapter.name}</h3>
@@ -408,7 +410,7 @@ export function SettingsView() {
                 </div>
                 <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>{adapter.purpose}</p>
                 <p className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                  <strong>Scopes:</strong> <span className="font-mono-tabular">{adapter.requiredScopes.join(', ')}</span>
+                  <strong>Scopes:</strong> <span className="tabular-nums">{adapter.requiredScopes.join(', ')}</span>
                 </p>
                 <p className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                   <strong>Current fallback:</strong> {adapter.manualFallback}

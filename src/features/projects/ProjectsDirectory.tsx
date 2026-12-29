@@ -2,9 +2,9 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 
-import { PROJECT_ROLE_LABELS, type ProjectSummary } from '@/domain/types';
+import { PROJECT_ROLE_LABELS, PROJECT_LIFECYCLE_LABELS, PROJECT_HEALTH_LABELS, type ProjectSummary } from '@/domain/types';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { DemoTag, HealthBadge } from '@/components/ui/Badges';
@@ -12,6 +12,12 @@ import { CadenceProgressRail } from '@/components/ui/CadenceMark';
 import { PlusIcon } from '@/components/ui/Icons';
 import { ModalDialog } from '@/components/ui/ModalDialog';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
+
+const initialFilters = { search: '', lifecycle: 'all', health: 'all', sort: 'name', page: 1, size: 10 };
+function roleLabel(project: ProjectSummary) {
+  return project.actorRoleNames?.length ? project.actorRoleNames.join(', ') :
+    project.actorProjectRole ? PROJECT_ROLE_LABELS[project.actorProjectRole] : 'Workspace member';
+}
 
 export function ProjectsDirectory() {
   const router = useRouter();
@@ -24,6 +30,39 @@ export function ProjectsDirectory() {
     session?.actor?.workspaceRole === 'admin' || session?.actor?.workspaceRole === 'lead';
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [filters, setFilters] = useState(initialFilters);
+  const [loadedKey, setLoadedKey] = useState('');
+  const storageKey = 'cadence-project-directory-' + (session?.workspace?.id ?? 'none') + '-' + (session?.actor?.id ?? 'anonymous');
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(storageKey) || '{}');
+        setFilters({ ...initialFilters, ...saved, page: Number.isInteger(saved.page) && saved.page > 0 ? saved.page : 1,
+          size: [10, 25, 50].includes(saved.size) ? saved.size : 10 });
+      } catch { setFilters(initialFilters); }
+      setLoadedKey(storageKey);
+    });
+    return () => { active = false; };
+  }, [storageKey]);
+  useEffect(() => {
+    if (loadedKey !== storageKey) return;
+    try { window.localStorage.setItem(storageKey, JSON.stringify(filters)); } catch { /* Storage may be unavailable. */ }
+  }, [filters, storageKey, loadedKey]);
+  const updateFilters = (next: Partial<typeof initialFilters>) => setFilters(previous => ({ ...previous, page: 1, ...next }));
+  const filteredProjects = useMemo(() => {
+    const query = filters.search.toLowerCase().trim();
+    return projects.filter(p => (!query || [p.name, p.key, p.summary, roleLabel(p)].some(s => s.toLowerCase().includes(query))) &&
+      (filters.lifecycle === 'all' || p.lifecycleStage === filters.lifecycle) &&
+      (filters.health === 'all' || p.healthSummary.health === filters.health))
+      .sort((a, b) => filters.sort === 'date' ? (a.targetDate ?? '9999').localeCompare(b.targetDate ?? '9999') :
+        filters.sort === 'attention' ? b.healthSummary.blockedCount + b.healthSummary.overdueCount - a.healthSummary.blockedCount - a.healthSummary.overdueCount :
+        a.name.localeCompare(b.name));
+  }, [projects, filters]);
+  const pageCount = Math.max(1, Math.ceil(filteredProjects.length / filters.size));
+  const page = Math.min(filters.page, pageCount);
+  const visibleProjects = filteredProjects.slice((page - 1) * filters.size, page * filters.size);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -91,8 +130,12 @@ export function ProjectsDirectory() {
       setSummary('');
       setTargetDate('');
       setCreateOpen(false);
+      // Details have already been saved by creation. Persist the next step without making creation fail.
+      try {
+        await apiRequest(`/api/projects/${created.id}`, { method: 'PATCH', body: JSON.stringify({ setupStep: 'responsibilities' }) });
+      } catch { /* The URL still opens Responsibilities; Details remains editable. */ }
       notifyDataChanged();
-      router.push(`/projects/${created.id}/setup`);
+      router.push(`/projects/${created.id}/setup?step=responsibilities`);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Unable to create project.');
     } finally {
@@ -107,11 +150,11 @@ export function ProjectsDirectory() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+          <h1 className="text-3xl font-semibold tracking-tight leading-tight" style={{ color: 'var(--ink-primary)' }}>
             Projects
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
-            Dynamic project-level roles keep ownership flexible across teams without changing workspace access level.
+            Find a project, check progress, or start a new plan.
           </p>
         </div>
         {canCreate ? (
@@ -137,6 +180,14 @@ export function ProjectsDirectory() {
         />
       ) : (
         <div className="cadence-surface overflow-hidden">
+          <div className="p-3 flex flex-wrap items-end gap-2" style={{ borderBottom: '1px solid var(--border-default)' }}>
+            <label className="grow min-w-40 text-xs">Search projects<input className="cadence-input w-full mt-1" type="search" placeholder="Name, key, or responsibility" value={filters.search} onChange={e => updateFilters({ search: e.target.value })} /></label>
+            <label className="text-xs">Lifecycle<select className="cadence-input block mt-1" value={filters.lifecycle} onChange={e => updateFilters({ lifecycle: e.target.value })}><option value="all">All stages</option>{Object.entries(PROJECT_LIFECYCLE_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
+            <label className="text-xs">Health<select className="cadence-input block mt-1" value={filters.health} onChange={e => updateFilters({ health: e.target.value })}><option value="all">All health</option>{Object.entries(PROJECT_HEALTH_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
+            <label className="text-xs">Sort by<select className="cadence-input block mt-1" value={filters.sort} onChange={e => updateFilters({ sort: e.target.value })}><option value="name">Name</option><option value="date">Target date</option><option value="attention">Needs attention</option></select></label>
+            <button className="cadence-btn-secondary" onClick={() => setFilters(initialFilters)}>Clear</button>
+          </div>
+          {visibleProjects.length === 0 && <div className="p-5 text-sm">No matching projects. Try adjusting the filters.</div>}
           <div className="hidden md:block overflow-x-auto">
             <table className="cadence-table">
               <thead>
@@ -152,14 +203,14 @@ export function ProjectsDirectory() {
                 </tr>
               </thead>
               <tbody>
-                {projects.map((p) => {
+                {visibleProjects.map((p) => {
                   const hs = p.healthSummary;
                   return (
                     <tr key={p.id}>
                       <td>
                         <div className="flex items-center gap-2">
                           <Link href={`/projects/${p.id}`} className="font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
-                            <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                            <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
                               {p.key}
                             </span>
                             {p.name}
@@ -170,21 +221,21 @@ export function ProjectsDirectory() {
                           {p.summary}
                         </p>
                       </td>
-                      <td><HealthBadge health={hs.health} /></td>
+                      <td><HealthBadge health={hs.health} /><div className="text-[11px] mt-1" style={{ color: 'var(--ink-muted)' }}>{PROJECT_LIFECYCLE_LABELS[p.lifecycleStage]}</div></td>
                       <td className="text-xs whitespace-nowrap" style={{ color: 'var(--ink-secondary)' }}>
-                        {p.actorProjectRole ? PROJECT_ROLE_LABELS[p.actorProjectRole] : 'Workspace member'}
+                        {roleLabel(p)}
                       </td>
                       <td>
                         <CadenceProgressRail done={hs.doneTasks} total={hs.totalTasks} blocked={hs.blockedCount} compact />
                       </td>
-                      <td className="font-mono-tabular text-xs whitespace-nowrap">{formatShortDate(p.targetDate)}</td>
+                      <td className="tabular-nums text-xs whitespace-nowrap">{formatShortDate(p.targetDate)}</td>
                       <td className="text-xs whitespace-nowrap">
                         {p.nextMilestone ? `${p.nextMilestone.title} (${formatShortDate(p.nextMilestone.targetDate)})` : 'None'}
                       </td>
-                      <td className="text-right font-mono-tabular text-xs" style={{ color: hs.blockedCount > 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}>
+                      <td className="text-right tabular-nums text-xs" style={{ color: hs.blockedCount > 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}>
                         {hs.blockedCount}
                       </td>
-                      <td className="text-right font-mono-tabular text-xs" style={{ color: hs.overdueCount > 0 ? 'var(--status-warn-text)' : 'var(--ink-secondary)' }}>
+                      <td className="text-right tabular-nums text-xs" style={{ color: hs.overdueCount > 0 ? 'var(--status-warn-text)' : 'var(--ink-secondary)' }}>
                         {hs.overdueCount}
                       </td>
                     </tr>
@@ -195,13 +246,13 @@ export function ProjectsDirectory() {
           </div>
 
           <ul className="md:hidden divide-y divide-(--border-default)">
-            {projects.map((p) => {
+            {visibleProjects.map((p) => {
               const hs = p.healthSummary;
               return (
                 <li key={p.id} className="p-3.5 space-y-1.5">
                   <div className="flex items-start justify-between gap-2">
                     <Link href={`/projects/${p.id}`} className="text-sm font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
-                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                      <span className="tabular-nums text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
                         {p.key}
                       </span>
                       {p.name}
@@ -210,8 +261,9 @@ export function ProjectsDirectory() {
                   </div>
                   <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>{p.summary}</p>
                   <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    <span>{PROJECT_LIFECYCLE_LABELS[p.lifecycleStage]}</span>
                     <span>{hs.totalTasks === 0 ? 'No tasks yet' : `${hs.doneTasks}/${hs.totalTasks} done`}</span>
-                    <span>{p.actorProjectRole ? PROJECT_ROLE_LABELS[p.actorProjectRole] : 'Workspace member'}</span>
+                    <span>{roleLabel(p)}</span>
                     {hs.blockedCount > 0 ? <span style={{ color: 'var(--status-danger-text)' }}>{hs.blockedCount} blocked</span> : null}
                     {hs.overdueCount > 0 ? <span style={{ color: 'var(--status-warn-text)' }}>{hs.overdueCount} overdue</span> : null}
                   </div>
@@ -219,6 +271,15 @@ export function ProjectsDirectory() {
               );
             })}
           </ul>
+          <div className="p-3 flex flex-wrap items-center justify-between gap-3" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <span className="text-xs" aria-live="polite">{filteredProjects.length ? (page - 1) * filters.size + 1 : 0}–{Math.min(page * filters.size, filteredProjects.length)} of {filteredProjects.length} projects</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs flex items-center gap-1">Per page<select className="cadence-input" value={filters.size} onChange={e => updateFilters({ size: Number(e.target.value) })}>{[10, 25, 50].map(size => <option key={size}>{size}</option>)}</select></label>
+              <button className="cadence-btn-secondary" disabled={page <= 1} onClick={() => updateFilters({ page: page - 1 })}>Previous</button>
+              <span className="text-xs">Page {page} of {pageCount}</span>
+              <button className="cadence-btn-secondary" disabled={page >= pageCount} onClick={() => updateFilters({ page: page + 1 })}>Next</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -247,7 +308,7 @@ export function ProjectsDirectory() {
                 placeholder="OPS"
                 value={key}
                 onChange={(e) => setKey(e.target.value.toUpperCase())}
-                className="cadence-input w-full font-mono-tabular uppercase"
+                className="cadence-input w-full tabular-nums uppercase"
               />
             </div>
             <div className="sm:col-span-2">

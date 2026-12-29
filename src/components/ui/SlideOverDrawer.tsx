@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { useDialogFocus } from './useDialogFocus';
 import { CloseIcon } from './Icons';
 
 interface SlideOverDrawerProps {
@@ -13,14 +14,7 @@ interface SlideOverDrawerProps {
 }
 
 export function SlideOverDrawer({ open, onClose, title, subtitle, headerBadge, children }: SlideOverDrawerProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
 
@@ -28,6 +22,8 @@ export function SlideOverDrawer({ open, onClose, title, subtitle, headerBadge, c
     <div
       className="fixed inset-0 z-50 flex justify-end"
       style={{ backgroundColor: 'rgba(17, 20, 23, 0.5)' }}
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -51,12 +47,12 @@ export function SlideOverDrawer({ open, onClose, title, subtitle, headerBadge, c
             <div className="flex items-center gap-2 flex-wrap">
               {headerBadge}
               {subtitle ? (
-                <span className="text-xs font-mono-tabular" style={{ color: 'var(--ink-secondary)' }}>
+                <span className="text-xs tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
                   {subtitle}
                 </span>
               ) : null}
             </div>
-            <h2 className="text-base font-semibold mt-1 wrap-break-word" style={{ color: 'var(--ink-primary)' }}>
+            <h2 tabIndex={-1} data-dialog-initial-focus className="text-base font-semibold mt-1 wrap-break-word" style={{ color: 'var(--ink-primary)' }}>
               {title}
             </h2>
           </div>

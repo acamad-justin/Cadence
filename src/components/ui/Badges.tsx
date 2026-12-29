@@ -101,7 +101,7 @@ export function PriorityBadge({ priority }: { priority: TaskPriority }) {
 
   return (
     <span
-      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap font-mono-tabular"
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap tabular-nums"
       style={badgeStyle(tone)}
     >
       <span aria-hidden="true">{marker}</span>

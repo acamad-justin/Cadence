@@ -13,7 +13,7 @@ export function MemberAvatar({ name, size = 'sm' }: { name: string; size?: 'xs' 
   const dims = size === 'xs' ? 'w-5 h-5 text-[10px]' : size === 'md' ? 'w-8 h-8 text-xs' : 'w-6 h-6 text-[10px]';
   return (
     <span
-      className={`inline-flex items-center justify-center shrink-0 font-semibold font-mono-tabular ${dims}`}
+      className={`inline-flex items-center justify-center shrink-0 font-semibold tabular-nums ${dims}`}
       style={{
         backgroundColor: 'var(--bg-subtle)',
         color: 'var(--ink-primary)',

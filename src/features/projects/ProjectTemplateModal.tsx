@@ -234,7 +234,7 @@ export function ProjectTemplateModal({
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-sm font-semibold" style={{ color: 'var(--ink-primary)' }}>{tpl.name}</span>
-                            <span className="font-mono-tabular text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                            <span className="tabular-nums text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                               {tpl.plan.phases.length} phases · {tpl.plan.tasks.length} tasks
                             </span>
                           </div>
@@ -276,7 +276,7 @@ export function ProjectTemplateModal({
                   setParseError(null);
                 }}
                 placeholder={OUTLINE_PLACEHOLDER}
-                className="cadence-input w-full text-xs font-mono-tabular"
+                className="cadence-input w-full text-xs tabular-nums"
               />
             </div>
             {parseError ? (

@@ -1,20 +1,9 @@
 export function CadenceWordmark({ className = '' }: { className?: string }) {
   return (
     <span className={`inline-flex items-center gap-2.5 ${className}`}>
-      <svg
-        width="18"
-        height="16"
-        viewBox="0 0 18 16"
-        fill="none"
-        aria-hidden="true"
-        className="shrink-0"
-      >
-        <rect x="0" y="9" width="3.5" height="7" rx="0.5" fill="var(--accent-fill)" fillOpacity="0.45" />
-        <rect x="6.5" y="5" width="3.5" height="11" rx="0.5" fill="var(--accent-fill)" fillOpacity="0.72" />
-        <rect x="13" y="1" width="3.5" height="15" rx="0.5" fill="var(--accent-fill)" />
-      </svg>
+      <span className="cadence-brand-icon" aria-hidden="true" />
       <span
-        className="font-editorial text-[1.25rem] font-medium leading-none"
+        className="cadence-wordmark-text text-xl font-semibold tracking-tight leading-none"
         style={{ color: 'var(--ink-primary)' }}
       >
         Cadence
@@ -67,7 +56,7 @@ export function CadenceProgressRail({
           <div style={{ width: `${blockedPct}%`, backgroundColor: 'var(--status-danger-text)' }} />
         ) : null}
       </div>
-      <span className="font-mono-tabular text-xs shrink-0" style={{ color: 'var(--ink-secondary)' }}>
+      <span className="tabular-nums text-xs shrink-0" style={{ color: 'var(--ink-secondary)' }}>
         {done}/{total}
       </span>
     </div>

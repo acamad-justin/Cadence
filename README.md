@@ -34,7 +34,7 @@ Both controls and their API endpoints (`/api/demo/status`, `/api/demo/load`, `/a
 When ready to run a real private workspace:
 
 1. Create a Supabase project (do not use demo seed records for real teams).
-2. Run all five SQL migrations in filename order. If migrations 001–004 are already applied, run only 005.
+2. Apply every unapplied SQL migration in `supabase/migrations/` in filename order (001 through 018 in this revision). Verify migration history and test in staging; never rerun an applied migration.
 3. Enable email/password signup and email confirmation for self-service workspace setup. Existing workspace membership remains invitation-only. Add the Cadence `/auth/callback` URL to Supabase Auth's allowed redirects.
 4. Configure environment variables (never commit `.env.local` or expose secret keys to the browser):
    ```env
@@ -63,7 +63,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the domain model, permissio
 
 ## Intentionally Deferred (Post-MVP)
 
-- Live GitHub PR/check synchronization, Figma handoff webhooks, Google Calendar milestone sync, and Discord/Slack digest notifications (contracts and manual fallback are defined in `src/integrations/`).
+- Figma handoff webhooks, Google Calendar milestone sync, and automatic scheduled external digests. Optional manual GitHub status checks and Admin-confirmed aggregate Slack/Discord digests are implemented.
 - Email invitation dispatch and automated signup token acceptance UI (MVP records invitation state in the database and enforces invitation-only lookup).
 - Advanced multi-sprint forecasting, burndown charts, and automated AI summaries.
 - File attachments (MVP uses linked evidence URLs for GitHub, Figma, Google Docs/Drive, and generic URLs).
@@ -73,3 +73,18 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the domain model, permissio
 - Local demo mode uses Node 24's built-in `node:sqlite` (experimental module warning may appear in server logs). Production should use Supabase PostgreSQL via `supabase/migrations/`.
 - Demo persona switching relies on an HttpOnly cookie and is strictly disabled whenever Supabase environment variables are present.
 - Next.js ESLint config currently emits no blocking issues; `eslint` v9 shows an upstream npm deprecation notice during install.
+
+## Workspace privileges and optional integrations
+
+Workspace access is hierarchical: Admin includes Lead capabilities, and Admins alone may grant or revoke privileged Admin/Lead access. Workspace owner/creator identity and project role assignments remain separate. One teammate can hold multiple project responsibilities, even as workspace Admin.
+
+New projects require a review evidence link by default; a project manager may explicitly turn this off. Existing project settings are preserved. The inbox provides personalized action items and recent extension decisions, with account-scoped read receipts in Supabase (demo read state stays in the browser).
+
+Optional integrations are disabled until configured for a specific Supabase workspace. Set these **server-only** values in Vercel project settings; never prefix them with NEXT_PUBLIC or commit secrets.
+
+- CADENCE_INTEGRATION_WORKSPACE_ID: the exact workspace UUID.
+- CADENCE_GITHUB_TOKEN: fine-grained read-only token for approved repositories (Pull requests, Checks, Metadata read permissions).
+- CADENCE_GITHUB_ALLOWED_REPOSITORIES: comma-separated owner/repo allowlist. Checks only linked PRs, never changes GitHub or automatically approves work.
+- CADENCE_DIGEST_WEBHOOK_URL: optional Slack incoming webhook or Discord webhook URL. Only an Admin can preview and explicitly send aggregate delivery counts; no task titles or member names are included and no scheduled posts are enabled.
+
+GitHub access: https://docs.github.com/en/rest/pulls/pulls and https://docs.github.com/en/rest/checks/runs. Discord webhook: https://docs.discord.com/developers/resources/webhook.

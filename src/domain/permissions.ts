@@ -27,6 +27,16 @@ export function canManageInvitations(actor: ActorLike): boolean {
   return isWorkspaceAdminOrLead(actor);
 }
 
+export function allowedWorkspaceRoles(actor: Pick<ActorLike, 'workspaceRole'>): readonly WorkspaceRole[] {
+  if (actor.workspaceRole === 'admin') return ['admin', 'lead', 'member', 'viewer'];
+  if (actor.workspaceRole === 'lead') return ['member', 'viewer'];
+  return [];
+}
+
+export function canManageWorkspaceRole(actor: Pick<ActorLike, 'workspaceRole'>, targetRole: WorkspaceRole): boolean {
+  return allowedWorkspaceRoles(actor).includes(targetRole);
+}
+
 export function canCreateProject(actor: ActorLike): boolean {
   return isWorkspaceAdminOrLead(actor);
 }

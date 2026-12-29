@@ -14,11 +14,11 @@ export const AVAILABILITY_FACTORS: Record<AvailabilityStatus, number> = {
   out_of_office: 0.0,
 };
 
-const WAITING_REVIEW_QA_RESERVE_FACTOR = 0.5;
-const READY_NEAR_TERM_FACTOR = 0.35;
-const SUPPORTING_IN_PROGRESS_FACTOR = 0.25;
-const QUEUE_ITEM_HOURS = 2;
-const NEAR_TERM_DAYS = 7;
+export const WAITING_REVIEW_QA_RESERVE_FACTOR = 0.5;
+export const READY_NEAR_TERM_FACTOR = 0.35;
+export const SUPPORTING_IN_PROGRESS_FACTOR = 0.25;
+export const QUEUE_ITEM_HOURS = 2;
+export const NEAR_TERM_DAYS = 7;
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
@@ -96,6 +96,7 @@ export function calculateMemberCapacity(
           plannedNearTermHours += hours * READY_NEAR_TERM_FACTOR;
         }
       } else if (task.status === 'in_progress' && supportingSet.has(task.id)) {
+        if (task.estimatedHours === null) unestimatedActiveCount += 1;
         supportingHours += hours * SUPPORTING_IN_PROGRESS_FACTOR;
       }
 

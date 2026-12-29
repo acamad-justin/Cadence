@@ -8,31 +8,31 @@ import { MemberAvatar } from '@/components/ui/MemberAvatar';
 
 export function TaskBoard({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpenTask: (id: string) => void }) {
   return (
-    <div className="overflow-x-auto pb-2" aria-label="Task board columns">
-      <div className="grid grid-cols-6 gap-3 min-w-285">
+    <div className="cadence-task-board" role="region" aria-label="Task board columns" tabIndex={0}>
+      <div className="cadence-task-board-grid">
         {TASK_STATUS_ORDER.map((status) => {
           const columnTasks = tasks.filter((t) => t.status === status);
           return (
             <div
               key={status}
-              className="flex flex-col rounded-md min-h-65"
+              className="cadence-task-column rounded-md"
               style={{ backgroundColor: 'var(--bg-subtle)', border: '1px solid var(--border-default)' }}
             >
               <div
-                className="px-3 py-2 flex items-center justify-between"
+                className="px-3 py-2 flex items-center justify-between shrink-0"
                 style={{ borderBottom: '1px solid var(--border-default)' }}
               >
                 <span className="text-xs font-semibold" style={{ color: 'var(--ink-primary)' }}>
                   {TASK_STATUS_LABELS[status]}
                 </span>
                 <span
-                  className="text-[11px] font-mono-tabular px-1.5 py-0.5 rounded"
+                  className="text-[11px] tabular-nums px-1.5 py-0.5 rounded"
                   style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ink-secondary)' }}
                 >
                   {columnTasks.length}
                 </span>
               </div>
-              <div className="p-2 space-y-2 flex-1">
+              <div className="cadence-task-column-scroll p-2 space-y-2" role="region" aria-label={`${TASK_STATUS_LABELS[status]} tasks (${columnTasks.length})`} tabIndex={0}>
                 {columnTasks.length === 0 ? (
                   <p className="text-[11px] p-2 text-center" style={{ color: 'var(--ink-muted)' }}>
                     Empty
@@ -43,7 +43,7 @@ export function TaskBoard({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpen
                       key={t.id}
                       type="button"
                       onClick={() => onOpenTask(t.id)}
-                      className="w-full text-left p-2.5 rounded transition-colors hover:border-(--accent-fill)"
+                      className="w-full text-left p-2.5 rounded transition-colors hover:bg-(--bg-hover) focus-visible:outline-offset-0"
                       style={{
                         backgroundColor: 'var(--bg-surface)',
                         border: t.isBlocked
@@ -52,7 +52,7 @@ export function TaskBoard({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpen
                       }}
                     >
                       <div className="flex items-center justify-between gap-1 mb-1">
-                        <span className="font-mono-tabular text-[11px] font-semibold" style={{ color: 'var(--accent-text)' }}>
+                        <span className="tabular-nums text-[11px] font-semibold" style={{ color: 'var(--accent-text)' }}>
                           {t.key}
                         </span>
                         <PriorityBadge priority={t.priority} />
@@ -91,12 +91,12 @@ export function TaskBoard({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpen
                             <span>Unassigned</span>
                           )}
                         </div>
-                        <span className="font-mono-tabular shrink-0">
+                        <span className="tabular-nums shrink-0">
                           {t.estimatedHours !== null ? formatEstimate(t.estimatedHours, t.estimateUnit) : 'Unest.'}
                         </span>
                       </div>
                       {t.dueDate || t.unresolvedDependencyCount > 0 ? (
-                        <div className="mt-1 flex items-center justify-between text-[10px] font-mono-tabular" style={{ color: 'var(--ink-muted)' }}>
+                        <div className="mt-1 flex items-center justify-between text-[10px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                           <span>{t.dueDate ? formatShortDate(t.dueDate) : ''}</span>
                           {t.unresolvedDependencyCount > 0 ? <span>{t.unresolvedDependencyCount} prereq</span> : null}
                         </div>
