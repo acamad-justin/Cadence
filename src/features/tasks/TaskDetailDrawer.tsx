@@ -28,7 +28,9 @@ import { ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { TaskExtensionRequests } from '@/features/tasks/TaskExtensionRequests';
 import { GitHubEvidenceStatus } from '@/features/integrations/GitHubEvidenceStatus';
 
-type DrawerTab = 'overview' | 'dependencies' | 'evidence' | 'history';
+import { TaskCanvasPanel } from '@/features/canvas/TaskCanvasPanel';
+
+type DrawerTab = 'overview' | 'dependencies' | 'evidence' | 'history' | 'canvas';
 
 function getPrimaryTargets(status: TaskStatus): TaskStatus[] {
   switch (status) {
@@ -1186,6 +1188,7 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
               [
                 ['overview', 'Overview'],
                 ['dependencies', `Dependencies (${task.dependencies.length + task.dependents.length})`],
+                ['canvas', 'Canvas'],
                 ['evidence', `Evidence (${task.links.length})`],
                 ['history', `Updates & History (${task.checkins.length + historyEvents.length})`],
               ] as const
@@ -1736,6 +1739,8 @@ export function TaskDetailDrawer({ taskId, onClose }: { taskId: string | null; o
               ) : null}
             </div>
           ) : null}
+
+          {activeTab === 'canvas' ? <TaskCanvasPanel taskId={task.id} /> : null}
 
           {activeTab === 'history' ? (
             <div className="space-y-5">

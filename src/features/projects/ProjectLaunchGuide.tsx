@@ -2,6 +2,7 @@
 
 import { useState, useSyncExternalStore } from 'react';
 
+import { canShowProjectLaunchGuide } from '@/domain/project-directory';
 import { CheckIcon } from '@/components/ui/Icons';
 
 interface ProjectLaunchGuideProps {
@@ -80,7 +81,7 @@ export function ProjectLaunchGuide({
   const step4Done = startedTaskCount > 0;
   const allDone = step2Done && step3Done && step4Done;
 
-  if (allDone || dismissed || locallyHidden) return null;
+  if (!canShowProjectLaunchGuide({ canManageProject, canMutateTasks }) || allDone || dismissed || locallyHidden) return null;
 
   const steps = [
     {

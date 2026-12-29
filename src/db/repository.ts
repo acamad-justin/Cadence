@@ -1,3 +1,4 @@
+import type { CanvasStore } from './canvas-store';
 import type { TaskExtensionState, CreateExtensionInput, DecideExtensionInput } from '@/domain/extensions';
 import type { InboxWorkData } from '@/domain/inbox';
 import type {
@@ -188,6 +189,7 @@ export interface CreateMemberInput {
 }
 
 export interface CadenceRepository {
+  readonly canvas?: CanvasStore;
   getWorkspace(): Promise<Workspace>;
   updateOnboarding(input: UpdateOnboardingInput, actor: WorkspaceMember): Promise<Workspace>;
   listMembers(): Promise<WorkspaceMember[]>;

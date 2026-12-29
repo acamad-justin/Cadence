@@ -34,7 +34,7 @@ Both controls and their API endpoints (`/api/demo/status`, `/api/demo/load`, `/a
 When ready to run a real private workspace:
 
 1. Create a Supabase project (do not use demo seed records for real teams).
-2. Apply every unapplied SQL migration in `supabase/migrations/` in filename order (001 through 018 in this revision). Verify migration history and test in staging; never rerun an applied migration.
+2. Apply every unapplied SQL migration in `supabase/migrations/` in filename order (001 through 020 in this revision). Verify migration history and test in staging; never rerun an applied migration.
 3. Enable email/password signup and email confirmation for self-service workspace setup. Existing workspace membership remains invitation-only. Add the Cadence `/auth/callback` URL to Supabase Auth's allowed redirects.
 4. Configure environment variables (never commit `.env.local` or expose secret keys to the browser):
    ```env
@@ -98,3 +98,15 @@ Sidebar and project links prefetch their data on hover, focus, or touch. Common 
 Migration 019 (`202612290019_realtime_workspace_refresh.sql`) is optional for the latency improvements, but enables workspace-filtered Supabase realtime refresh for projects, tasks, activity, and member changes. It adds only RLS-enabled tables to the existing realtime publication, without changing grants or policies. Apply after 001–018 if real-time events are wanted. The client continues working with periodic refresh when realtime is unavailable.
 
 To diagnose uncached loads on Vercel, inspect the `Server-Timing` header for authentication and data duration. Keep Vercel's function region close to the actual Supabase database region; do not assume the user's geographic location determines the database region. Browser cache timings do not establish production API latency.
+
+### Canvas foundation (migration 020)
+
+Canvas adds shared workspace boards and one dedicated board per task. Open **Canvas** in the sidebar or select **Canvas** inside a task drawer to create/open its board. Use the editor toolbar for sticky notes, text, rectangles, ellipses, frames and connections. The inspector supports text, position, size, color, layering, duplicate and remove; the editor supports pan, zoom, fit, minimap and undo/redo.
+
+Apply `202612290020_canvas_workspaces.sql` after migrations 001–019 in hosted Supabase. The local SQLite repository creates its canvas tables automatically. All boards are visible only within their workspace. General boards can be edited by workspace members; task boards can be edited by project members or workspace Admin/Lead. Viewers and unassigned project teammates are read-only. Deleting a task detaches its canvas rather than discarding the board.
+
+Changes autosave after a brief pause. Saves use an authenticated, atomic compare-and-set revision; if another person saves first, the editor preserves the unsaved in-memory draft and offers reload, save a separate copy, or export draft JSON. Pending drafts are isolated to the current session; save before signing out or refreshing. Comments can target a saved object. Clean views refresh on Realtime events and periodic focus checks. This is not a CRDT editor: simultaneous changes to the same board are not automatically merged. Live cursors, image uploads, reusable components, private per-board collaborator invitations, and full version history are future phases.
+
+No actual hosted database is altered by a local build.
+
+See [Hosted acceptance gate](docs/HOSTED_ACCEPTANCE.md) for staging authentication, isolation, Canvas synchronization, and measured latency checks before release.

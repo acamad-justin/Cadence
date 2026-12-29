@@ -5,6 +5,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { DEMO_IDS } from '@/db/seed-data';
+import { getDemoClearGuidance } from '@/domain/demo-clear-guidance';
 import { SqliteCadenceRepository } from '@/db/sqlite-repository';
 import { SupabaseCadenceRepository } from '@/db/supabase-repository';
 
@@ -122,6 +123,58 @@ describe('Demo Data controls (conflict protection, idempotent load, persistence,
     const activity = await repo.listActivity(50);
     const projCreated = activity.find((a) => a.action === 'project_created' && a.projectId === userProjectBySampleLead.id);
     expect(projCreated?.actorMemberId).toBe(sampleLead.id);
+    repo.close();
+  });
+
+  it('surfaces editable staffing separately from immutable history, including direct record links', async () => {
+    const repo = new SqliteCadenceRepository(':memory:', { seedIfEmpty: true });
+    const admin = (await repo.getMemberById(DEMO_IDS.leadDev))!;
+    const project = await repo.createProject({ key: 'TEAM', name: 'Custom team', summary: 'Retained project' }, admin);
+    const backend = (await repo.listProjectRoleSlots(project.id)).find(slot => slot.name === 'Backend')!;
+    await repo.assignMemberToRoleSlot(project.id, backend.id, DEMO_IDS.dev2, admin);
+    const task = await repo.createTask({ projectId: project.id, title: 'Assigned to sample', primaryOwnerId: DEMO_IDS.dev2 }, admin);
+    const status = await repo.getDemoDataStatus();
+    expect(status.clearConflicts.assignedToSampleMembers).toBeGreaterThan(0);
+    expect(status.clearConflicts.roleAssignmentsWithSampleRecords).toBeGreaterThan(0);
+    expect(status.clearConflicts.affectedTasks).toContainEqual({ id: task.id, projectId: project.id, key: task.key });
+    const groups = getDemoClearGuidance(status.clearConflicts);
+    expect(groups.find(g => g.id === 'assignments')?.preserveHistory).toBe(false);
+    await expect(repo.clearSampleData(admin)).rejects.toMatchObject({ status: 409, code: 'DEMO_CLEAR_CONFLICT' });
+    expect((await repo.getTaskDetail(task.id, admin))?.primaryOwnerId).toBe(DEMO_IDS.dev2);
+    repo.close();
+  });
+
+  it('protects Canvas links, creator/editor metadata, and comments from sample clearing', async () => {
+    const repo = new SqliteCadenceRepository(':memory:', { seedIfEmpty: true });
+    const admin = (await repo.getMemberById(DEMO_IDS.leadDev))!;
+    const sampleLead = (await repo.getMemberById(DEMO_IDS.dev1))!;
+    const sampleTask = (await repo.listTasks())[0]!;
+    const linked = (await repo.canvas.create(admin, 'Linked sample task canvas', sampleTask.id)).board;
+    const bySample = (await repo.canvas.create(sampleLead, 'Sample creator canvas')).board;
+    const byAdmin = (await repo.canvas.create(admin, 'Independent canvas')).board;
+    await repo.canvas.comment(sampleLead, byAdmin.id, { body: 'Preserve this attribution' });
+    const updated = await repo.canvas.save(sampleLead, byAdmin.id, { title: byAdmin.title, elements: [], revision: byAdmin.revision });
+    const status = await repo.getDemoDataStatus();
+    expect(status.clearConflicts.canvasBoardsWithSampleRecords).toBe(3);
+    expect(status.clearConflicts.canvasCommentsBySampleMembers).toBe(1);
+    expect(status.clearConflicts.affectedCanvases.map(c => c.id)).toEqual(expect.arrayContaining([linked.id, bySample.id, byAdmin.id]));
+    expect(getDemoClearGuidance(status.clearConflicts).find(g => g.id === 'canvas')?.preserveHistory).toBe(true);
+    await expect(repo.clearSampleData(admin)).rejects.toMatchObject({ status: 409, code: 'DEMO_CLEAR_CONFLICT' });
+    expect((await repo.canvas.get(admin, linked.id)).board.taskId).toBe(sampleTask.id);
+    const retained = await repo.canvas.get(admin, byAdmin.id);
+    expect(retained.board.updatedByName).toBe(updated.board.updatedByName);
+    expect(retained.comments[0]?.authorName).toBe(sampleLead.displayName);
+    repo.close();
+  });
+
+  it('preserves an independent base-admin canvas when clearing untouched samples', async () => {
+    const repo = new SqliteCadenceRepository(':memory:', { seedIfEmpty: true });
+    const admin = (await repo.getMemberById(DEMO_IDS.leadDev))!;
+    const board = (await repo.canvas.create(admin, 'Independent canvas')).board;
+    await repo.canvas.comment(admin, board.id, { body: 'Safe comment' });
+    expect((await repo.getDemoDataStatus()).clearConflicts.hasConflicts).toBe(false);
+    expect((await repo.clearSampleData(admin)).cleared).toBe(true);
+    expect((await repo.canvas.get(admin, board.id)).comments[0]?.body).toBe('Safe comment');
     repo.close();
   });
 

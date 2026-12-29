@@ -34,6 +34,7 @@ import { ProjectTemplateModal } from './ProjectTemplateModal';
 import { BulkAssignmentModal, type BulkAssignmentFocus } from './BulkAssignmentModal';
 import { RoleReadinessSummary } from './RoleReadinessSummary';
 import { conflictingApprovalTask, roleReadinessBreakdown } from '@/domain/readiness';
+import { canShowProjectLaunchGuide } from '@/domain/project-directory';
 import { missingAssignment } from '@/domain/bulk-assignment';
 import { isDeliveryRoleVacant } from '@/domain/role-staffing';
 import { TaskBoard } from './TaskBoard';
@@ -699,7 +700,7 @@ export function ProjectWorkspace({ projectId }: { projectId: string }) {
                 ))}
               </ul>
 
-              {guideDismissed ? (
+              {guideDismissed && canShowProjectLaunchGuide(permissions) ? (
                 <button
                   type="button"
                   onClick={() => setProjectGuideDismissed(project.id, false)}

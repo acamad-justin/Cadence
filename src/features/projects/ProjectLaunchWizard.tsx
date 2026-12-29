@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 import {
   PROJECT_LIFECYCLE_LABELS,
@@ -15,10 +15,11 @@ import { conflictingApprovalTask, isProjectSetupStepComplete, roleReadinessBreak
 import { missingAssignment } from '@/domain/bulk-assignment';
 import { BulkAssignmentModal, type BulkAssignmentFocus } from './BulkAssignmentModal';
 import { RoleReadinessSummary } from './RoleReadinessSummary';
+import { createWizardActionGate, createWizardRequestGuard, parseSetupStep, resolveWizardStep } from './wizard-navigation';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { CheckIcon, PlusIcon } from '@/components/ui/Icons';
-import { ErrorState, LoadingState } from '@/components/ui/StateViews';
+import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 import { ProjectResponsibilitiesBoard } from '@/features/responsibilities/ProjectResponsibilitiesBoard';
 import { ProjectRoadmap } from '@/features/projects/ProjectRoadmap';
 import { ProjectTemplateModal } from '@/features/projects/ProjectTemplateModal';
@@ -32,129 +33,134 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [launchCommitted, setLaunchCommitted] = useState(false);
+  const launchCommittedRef = useRef(false);
   const [templateOpen, setTemplateOpen] = useState(false);
   const [assignmentFocus, setAssignmentFocus] = useState<BulkAssignmentFocus | null>(null);
   const [highlightRoleId, setHighlightRoleId] = useState<string | null>(null);
 
-  const [step, setStep] = useState<ProjectSetupStep>('details');
+  const [requestedStep, setRequestedStep] = useState<ProjectSetupStep | null>(null);
+  const urlStep = parseSetupStep(searchParams.get('step'));
+  const step = resolveWizardStep(requestedStep, urlStep, data?.project.setupStep);
+  const requestGuard = useRef(createWizardRequestGuard());
+  const actionGate = useRef(createWizardActionGate());
   const [name, setName] = useState('');
   const [summary, setSummary] = useState('');
   const [targetDate, setTargetDate] = useState('');
   const [requireReviewEvidence, setRequireReviewEvidence] = useState(false);
 
   const load = useCallback(async () => {
+    const isCurrent = requestGuard.current.start();
     try {
       const ws = await apiRequest<ProjectWorkspaceData>(`/api/projects/${projectId}`);
+      if (!isCurrent()) return;
       setData(ws);
       setName(ws.project.name);
       setSummary(ws.project.summary);
       setTargetDate(ws.project.targetDate ?? '');
       setRequireReviewEvidence(ws.project.requireReviewEvidence);
-      const urlStep = searchParams.get('step') as ProjectSetupStep | null;
-      if (urlStep && PROJECT_SETUP_STEPS.some((s) => s.id === urlStep)) {
-        setStep(urlStep);
-      } else {
-        setStep(ws.project.setupStep);
-      }
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load project setup.');
+      if (isCurrent()) setError(err instanceof Error ? err.message : 'Unable to load project setup.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [projectId, searchParams]);
+  }, [projectId]);
 
   useEffect(() => {
+    const guard = requestGuard.current;
     let active = true;
-    apiRequest<ProjectWorkspaceData>(`/api/projects/${projectId}`)
-      .then((ws) => {
-        if (!active) return;
-        setData(ws);
-        setName(ws.project.name);
-        setSummary(ws.project.summary);
-        setTargetDate(ws.project.targetDate ?? '');
-        setRequireReviewEvidence(ws.project.requireReviewEvidence);
-        const urlStep = searchParams.get('step') as ProjectSetupStep | null;
-        if (urlStep && PROJECT_SETUP_STEPS.some((s) => s.id === urlStep)) {
-          setStep(urlStep);
-        } else {
-          setStep(ws.project.setupStep);
-        }
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load project setup.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    void Promise.resolve().then(() => { if (active) return load(); });
     return () => {
       active = false;
+      guard.invalidate();
     };
-  }, [projectId, searchParams, dataVersion]);
+  }, [load, dataVersion]);
+
+  useEffect(() => {
+    // Clear the local step only after Next.js confirms the requested URL.
+    // A stale router render or a delayed project request must never reset it.
+    if (!urlStep) return;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (active) setRequestedStep(current => current === urlStep ? null : current);
+    });
+    return () => { active = false; };
+  }, [urlStep]);
+
+  const navigateToStep = (nextStep: ProjectSetupStep) => {
+    setRequestedStep(nextStep);
+    router.replace(`/projects/${projectId}/setup?step=${nextStep}`, { scroll: false });
+  };
 
   const persistStep = async (nextStep: ProjectSetupStep) => {
-    setStep(nextStep);
-    router.replace(`/projects/${projectId}/setup?step=${nextStep}`, { scroll: false });
-    if (!data?.permissions.canManageProject) return;
-    try {
-      await apiRequest(`/api/projects/${projectId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ setupStep: nextStep }),
-      });
-    } catch {
-      // Non-fatal navigation persistence
-    }
+    if (nextStep === step) return;
+    await actionGate.current.run(setSaving, async () => {
+      setError(null);
+      try {
+        if (data?.permissions.canManageProject) {
+          await apiRequest(`/api/projects/${projectId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ setupStep: nextStep }),
+          });
+          // Await current readiness at the stages where launch decisions are made.
+          if (nextStep === 'readiness' || nextStep === 'launch') await load();
+        }
+        navigateToStep(nextStep);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save this setup step. Please try again.');
+      }
+    });
   };
 
   const handleSaveDetails = async (e: FormEvent) => {
     e.preventDefault();
-    setSaving(true);
-    setError(null);
-    try {
-      await apiRequest(`/api/projects/${projectId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          name,
-          summary,
-          targetDate: targetDate || null,
-          requireReviewEvidence,
-          setupStep: 'responsibilities',
-        }),
-      });
-      notifyDataChanged();
-      setStep('responsibilities');
-      router.replace(`/projects/${projectId}/setup?step=responsibilities`, { scroll: false });
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save project details.');
-    } finally {
-      setSaving(false);
-    }
+    await actionGate.current.run(setSaving, async () => {
+      setError(null);
+      try {
+        await apiRequest(`/api/projects/${projectId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name,
+            summary,
+            targetDate: targetDate || null,
+            requireReviewEvidence,
+            setupStep: 'responsibilities',
+          }),
+        });
+        notifyDataChanged();
+        navigateToStep('responsibilities');
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save project details.');
+      }
+    });
   };
 
   const handleLaunch = async () => {
-    if (!data?.project.readiness.readyToLaunch || data.project.setupCompletedAt) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await apiRequest(`/api/projects/${projectId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ completeSetup: true }),
-      });
-      notifyDataChanged();
-      router.push(`/projects/${projectId}`);
-    } catch (err) {
-      await load();
-      setError(err instanceof Error ? err.message : 'Unable to launch project.');
-      setSaving(false);
-    }
+    if (launchCommittedRef.current || !data?.project.readiness.readyToLaunch || data.project.setupCompletedAt) return;
+    await actionGate.current.run(setSaving, async () => {
+      setError(null);
+      try {
+        await apiRequest(`/api/projects/${projectId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ completeSetup: true }),
+        });
+        launchCommittedRef.current = true;
+        setLaunchCommitted(true);
+        notifyDataChanged();
+        router.push(`/projects/${projectId}`);
+      } catch (err) {
+        await load();
+        setError(err instanceof Error ? err.message : 'Unable to launch project.');
+      }
+    });
   };
 
   if (loading && !data) return <LoadingState label="Loading project launch setup..." />;
   if (error && !data) return <ErrorState message={error} onRetry={() => void load()} />;
   if (!data) return <ErrorState message="Project not found." />;
+  if (!data.permissions.canManageProject) return <EmptyState title="Project setup is managed by a project lead or workspace manager" description="You can view project readiness and delivery progress in the project overview." action={<Link href={`/projects/${projectId}?tab=overview`} className="cadence-btn-secondary">View project overview</Link>} />;
 
   const { project, phases, tasks, permissions, roleSlots } = data;
   const roleBreakdown = roleReadinessBreakdown(roleSlots);
@@ -188,7 +194,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
       }
     };
     if (check.id === 'criteria' || check.id === 'blockers') return <Link href={check.href} className="cadence-btn-secondary text-xs shrink-0">{check.actionLabel}</Link>;
-    return <button type="button" onClick={action} className="cadence-btn-secondary text-xs shrink-0">{tasks.length === 0 && ['ownership', 'gates'].includes(check.id) ? 'Add tasks first' : check.actionLabel}</button>;
+    return <button type="button" onClick={action} disabled={saving} className="cadence-btn-secondary text-xs shrink-0">{tasks.length === 0 && ['ownership', 'gates'].includes(check.id) ? 'Add tasks first' : check.actionLabel}</button>;
   }
 
   return (
@@ -218,7 +224,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
       </header>
 
       {/* Step Indicator */}
-      <nav aria-label="Project launch steps" className="overflow-x-auto pb-1">
+      <nav aria-label="Project launch steps" aria-busy={saving} className="overflow-x-auto pb-1">
         <ol className="flex items-center gap-2 min-w-max">
           {PROJECT_SETUP_STEPS.map((s) => {
             const active = s.id === step;
@@ -228,6 +234,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                 <button
                   type="button"
                   onClick={() => void persistStep(s.id)}
+                  disabled={saving}
                   className="inline-flex items-center gap-2 px-3 py-2 rounded text-xs transition-colors cadence-tap-target"
                   style={{
                     backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
@@ -236,7 +243,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                     fontWeight: active ? 600 : 400,
                   }}
                   aria-current={active ? 'step' : undefined}
-                  aria-label={`${s.number}. ${s.label}${completed ? ' (complete)' : s.id === 'phases' ? ' (not planned, optional)' : ' (not complete)'}`}
+                  aria-label={`${s.number}. ${s.label}${completed ? ' (complete)' : s.id === 'phases' ? ' (not planned)' : ' (not complete)'}`}
                 >
                   <span className="tabular-nums text-[11px]">
                     {completed ? <CheckIcon className="w-3.5 h-3.5" /> : s.number}
@@ -249,6 +256,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
         </ol>
       </nav>
 
+      {saving ? <p role="status" className="text-xs" style={{ color: 'var(--ink-secondary)' }}>Saving setup changes…</p> : null}
       {error ? (
         <p className="p-3 rounded text-xs" role="alert" style={{ backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)', border: '1px solid var(--status-danger-border)' }}>
           {error}
@@ -329,7 +337,7 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
                   {saving ? 'Saving...' : 'Save & continue'}
                 </button>
               ) : (
-                <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">
+                <button type="button" onClick={goNext} disabled={saving} className="cadence-btn-primary text-xs">
                   Next
                 </button>
               )}
@@ -348,8 +356,8 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               onChange={() => void load()}
             />
             <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
-              <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
-              <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Phases</button>
+              <button type="button" onClick={goPrev} disabled={saving} className="cadence-btn-secondary text-xs">Back</button>
+              <button type="button" onClick={goNext} disabled={saving} className="cadence-btn-primary text-xs">{saving ? 'Saving...' : 'Next: Phases'}</button>
             </div>
           </div>
         ) : null}
@@ -380,8 +388,8 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               }}
             />
             <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
-              <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
-              <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Tasks</button>
+              <button type="button" onClick={goPrev} disabled={saving} className="cadence-btn-secondary text-xs">Back</button>
+              <button type="button" onClick={goNext} disabled={saving} className="cadence-btn-primary text-xs">{saving ? 'Saving...' : 'Next: Tasks'}</button>
             </div>
           </div>
         ) : null}
@@ -426,8 +434,8 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               </ul>
             )}
             <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
-              <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
-              <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Readiness check</button>
+              <button type="button" onClick={goPrev} disabled={saving} className="cadence-btn-secondary text-xs">Back</button>
+              <button type="button" onClick={goNext} disabled={saving} className="cadence-btn-primary text-xs">{saving ? 'Saving...' : 'Next: Readiness check'}</button>
             </div>
           </div>
         ) : null}
@@ -469,8 +477,8 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               ))}
             </ul>
             <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
-              <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
-              <button type="button" onClick={goNext} className="cadence-btn-primary text-xs">Next: Launch</button>
+              <button type="button" onClick={goPrev} disabled={saving} className="cadence-btn-secondary text-xs">Back</button>
+              <button type="button" onClick={goNext} disabled={saving} className="cadence-btn-primary text-xs">{saving ? 'Saving...' : 'Next: Launch'}</button>
             </div>
           </div>
         ) : null}
@@ -516,12 +524,12 @@ export function ProjectLaunchWizard({ projectId }: { projectId: string }) {
               </div>
             </dl>
             <div className="sticky bottom-0 z-10 flex justify-between gap-2 py-3 -mx-5 px-5 sm:-mx-6 sm:px-6" style={{ borderTop: '1px solid var(--border-default)', backgroundColor: 'var(--bg-surface)' }}>
-              <button type="button" onClick={goPrev} className="cadence-btn-secondary text-xs">Back</button>
+              <button type="button" onClick={goPrev} disabled={saving} className="cadence-btn-secondary text-xs">Back</button>
               {alreadyLaunched ? (
                 <Link href={`/projects/${projectId}`} className="cadence-btn-primary text-xs">Open project</Link>
               ) : (
-                <button type="button" disabled={saving || !permissions.canManageProject || !project.readiness.readyToLaunch} onClick={() => void handleLaunch()} className="cadence-btn-primary text-xs">
-                  {saving ? 'Launching...' : 'Launch project'}
+                <button type="button" disabled={saving || launchCommitted || !permissions.canManageProject || !project.readiness.readyToLaunch} onClick={() => void handleLaunch()} className="cadence-btn-primary text-xs">
+                  {saving || launchCommitted ? 'Launching...' : 'Launch project'}
                 </button>
               )}
             </div>

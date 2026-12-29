@@ -1,3 +1,4 @@
+import { SqliteCanvasStore } from './canvas-store';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -486,6 +487,7 @@ function mapTask(row: Record<string, unknown>): Task {
 
 export class SqliteCadenceRepository implements CadenceRepository {
   private readonly db: SqliteDatabase;
+  readonly canvas: SqliteCanvasStore;
   private readonly isMemory: boolean;
 
   constructor(dbPath: string, options?: { seedIfEmpty?: boolean }) {
@@ -611,6 +613,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
     `);
 
 
+    this.canvas = new SqliteCanvasStore(this.db);
     const workspaceCountRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM workspaces').get();
     const stateRow = this.db.prepare('SELECT id FROM demo_seed_state WHERE id = 1').get();
     const isFreshDb = !workspaceCountRow || num(workspaceCountRow.cnt) === 0;
@@ -1065,6 +1068,9 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const sampleProjects = 'SELECT id FROM projects WHERE is_sample_seed = 1';
     const sampleTasks = 'SELECT id FROM tasks WHERE is_sample_seed = 1';
     const sampleMembers = 'SELECT id FROM workspace_members WHERE is_sample_seed = 1 AND id <> ?';
+    const sampleRoles = 'SELECT id FROM project_role_slots WHERE is_sample_seed = 1';
+    const samplePhases = 'SELECT id FROM project_phases WHERE is_sample_seed = 1';
+    const sampleMilestones = 'SELECT id FROM milestones WHERE is_sample_seed = 1';
 
     const tasksInSampleProjects = count(
       `SELECT COUNT(*) AS cnt FROM tasks WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})`
@@ -1081,6 +1087,51 @@ export class SqliteCadenceRepository implements CadenceRepository {
     const customPhasesInSampleProjects = count(
       `SELECT COUNT(*) AS cnt FROM project_phases WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})`
     );
+    // Newer project structures and audit-bearing records also reference sample rows.
+    // Every such record is protected from cascades and SET NULL attribution changes.
+    const roleAssignmentsWithSampleRecords = count(
+      `SELECT COUNT(*) AS cnt FROM project_role_assignments WHERE is_sample_seed = 0
+        AND (project_id IN (${sampleProjects}) OR role_slot_id IN (${sampleRoles}) OR member_id IN (${sampleMembers}))`,
+      fallbackAdminId
+    );
+    const phaseDependenciesWithSamplePhases = count(
+      `SELECT COUNT(*) AS cnt FROM project_phase_dependencies WHERE is_sample_seed = 0
+        AND (phase_id IN (${samplePhases}) OR depends_on_phase_id IN (${samplePhases}))`
+    );
+    const supportingRolesWithSampleRecords = count(
+      `SELECT COUNT(*) AS cnt FROM task_supporting_roles WHERE is_sample_seed = 0
+        AND (task_id IN (${sampleTasks}) OR role_slot_id IN (${sampleRoles}))`
+    );
+    const tasksWithSamplePlanningReferences = count(
+      `SELECT COUNT(*) AS cnt FROM tasks WHERE is_sample_seed = 0
+        AND (milestone_id IN (${sampleMilestones}) OR phase_id IN (${samplePhases}) OR responsible_role_id IN (${sampleRoles}))`
+    );
+    // Extension records are always user-created; there are no seeded extension requests.
+    const extensionsWithSampleRecords = count(
+      `SELECT COUNT(*) AS cnt FROM task_extension_requests
+        WHERE task_id IN (${sampleTasks}) OR requester_id IN (${sampleMembers}) OR decided_by_id IN (${sampleMembers})`,
+      fallbackAdminId, fallbackAdminId
+    );
+    const templatesWithSampleRecords = count(
+      `SELECT COUNT(*) AS cnt FROM project_templates WHERE is_sample_seed = 0
+        AND (source_project_id IN (${sampleProjects}) OR created_by_member_id IN (${sampleMembers}))`,
+      fallbackAdminId
+    );
+    const canvasBoardsWithSampleRecords = count(
+      `SELECT COUNT(*) AS cnt FROM canvas_boards WHERE
+        task_id IN (${sampleTasks}) OR created_by IN (${sampleMembers}) OR updated_by IN (${sampleMembers})`,
+      fallbackAdminId, fallbackAdminId
+    );
+    const canvasCommentsBySampleMembers = count(
+      `SELECT COUNT(*) AS cnt FROM canvas_comments WHERE author_id IN (${sampleMembers})`,
+      fallbackAdminId
+    );
+    const affectedCanvases = this.db.prepare(`
+      SELECT b.id, b.title FROM canvas_boards b WHERE
+        b.task_id IN (${sampleTasks}) OR b.created_by IN (${sampleMembers}) OR b.updated_by IN (${sampleMembers})
+        OR b.id IN (SELECT board_id FROM canvas_comments WHERE author_id IN (${sampleMembers}))
+      ORDER BY b.title LIMIT 8
+    `).all(fallbackAdminId, fallbackAdminId, fallbackAdminId).map(r => ({ id: str(r.id), title: str(r.title) }));
     const linksOnSampleTasks = count(
       `SELECT COUNT(*) AS cnt FROM task_links WHERE is_sample_seed = 0 AND task_id IN (${sampleTasks})`
     );
@@ -1149,6 +1200,42 @@ export class SqliteCadenceRepository implements CadenceRepository {
     );
     const assignedToSampleMembers = assignedUserTasks + assignedUserMemberships + assignedUserSupporters;
 
+    const affectedTasks = this.db.prepare(`
+      SELECT t.id, t.project_id, t.key FROM tasks t
+      WHERE (t.is_sample_seed = 0 AND (
+          t.project_id IN (${sampleProjects}) OR
+          t.primary_owner_id IN (${sampleMembers}) OR t.reviewer_id IN (${sampleMembers}) OR
+          t.qa_owner_id IN (${sampleMembers}) OR t.blocker_owner_id IN (${sampleMembers}) OR
+          t.milestone_id IN (${sampleMilestones}) OR t.phase_id IN (${samplePhases}) OR
+          t.responsible_role_id IN (${sampleRoles})
+        )) OR t.id IN (
+          SELECT task_id FROM task_supporters WHERE is_sample_seed = 0
+            AND (task_id IN (${sampleTasks}) OR member_id IN (${sampleMembers}))
+          UNION SELECT task_id FROM task_dependencies WHERE is_sample_seed = 0
+            AND (task_id IN (${sampleTasks}) OR depends_on_task_id IN (${sampleTasks}))
+          UNION SELECT task_id FROM task_supporting_roles WHERE is_sample_seed = 0
+            AND (task_id IN (${sampleTasks}) OR role_slot_id IN (${sampleRoles}))
+          UNION SELECT task_id FROM task_links WHERE is_sample_seed = 0 AND task_id IN (${sampleTasks})
+          UNION SELECT task_id FROM task_checkins WHERE is_sample_seed = 0 AND task_id IN (${sampleTasks})
+          UNION SELECT task_id FROM task_extension_requests WHERE
+            task_id IN (${sampleTasks}) OR requester_id IN (${sampleMembers}) OR decided_by_id IN (${sampleMembers})
+        )
+      ORDER BY t.key LIMIT 8
+    `).all(fallbackAdminId, fallbackAdminId, fallbackAdminId, fallbackAdminId, fallbackAdminId, fallbackAdminId, fallbackAdminId)
+      .map(r => ({ id: str(r.id), projectId: str(r.project_id), key: str(r.key) }));
+    const affectedProjects = this.db.prepare(`
+      SELECT p.id, p.key, p.name FROM projects p WHERE p.id IN (
+        SELECT project_id FROM tasks WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})
+        UNION SELECT project_id FROM milestones WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})
+        UNION SELECT project_id FROM project_phases WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})
+        UNION SELECT project_id FROM project_role_slots WHERE is_sample_seed = 0 AND project_id IN (${sampleProjects})
+        UNION SELECT project_id FROM project_members WHERE is_sample_seed = 0
+          AND (project_id IN (${sampleProjects}) OR member_id IN (${sampleMembers}))
+        UNION SELECT project_id FROM project_role_assignments WHERE is_sample_seed = 0
+          AND (project_id IN (${sampleProjects}) OR role_slot_id IN (${sampleRoles}) OR member_id IN (${sampleMembers}))
+      ) ORDER BY p.key LIMIT 8
+    `).all(fallbackAdminId, fallbackAdminId).map(r => ({ id: str(r.id), key: str(r.key), name: str(r.name) }));
+
     const examples: string[] = [];
     const pushExample = (text: string) => {
       if (examples.length < 8) examples.push(text);
@@ -1199,13 +1286,30 @@ export class SqliteCadenceRepository implements CadenceRepository {
       supportersOnSampleTasks > 0 ||
       activityOnSampleRecords > 0 ||
       authoredBySampleMembers > 0 ||
-      assignedToSampleMembers > 0;
+      assignedToSampleMembers > 0 ||
+      roleAssignmentsWithSampleRecords > 0 || phaseDependenciesWithSamplePhases > 0 ||
+      supportingRolesWithSampleRecords > 0 || tasksWithSamplePlanningReferences > 0 ||
+      extensionsWithSampleRecords > 0 || templatesWithSampleRecords > 0 ||
+      canvasBoardsWithSampleRecords > 0 || canvasCommentsBySampleMembers > 0;
 
     return {
       hasConflicts,
       tasksInSampleProjects,
       milestonesInSampleProjects,
       membershipsInSampleProjects,
+      customRolesInSampleProjects,
+      customPhasesInSampleProjects,
+      roleAssignmentsWithSampleRecords,
+      phaseDependenciesWithSamplePhases,
+      supportingRolesWithSampleRecords,
+      tasksWithSamplePlanningReferences,
+      extensionsWithSampleRecords,
+      templatesWithSampleRecords,
+      canvasBoardsWithSampleRecords,
+      canvasCommentsBySampleMembers,
+      affectedCanvases,
+      affectedTasks,
+      affectedProjects,
       linksOnSampleTasks,
       checkinsOnSampleTasks,
       dependenciesWithSampleTasks,
@@ -5108,6 +5212,19 @@ export class SqliteCadenceRepository implements CadenceRepository {
           tasksInSampleProjects: 0,
           milestonesInSampleProjects: 0,
           membershipsInSampleProjects: 0,
+          customRolesInSampleProjects: 0,
+          customPhasesInSampleProjects: 0,
+          roleAssignmentsWithSampleRecords: 0,
+          phaseDependenciesWithSamplePhases: 0,
+          supportingRolesWithSampleRecords: 0,
+          tasksWithSamplePlanningReferences: 0,
+          extensionsWithSampleRecords: 0,
+          templatesWithSampleRecords: 0,
+          canvasBoardsWithSampleRecords: 0,
+          canvasCommentsBySampleMembers: 0,
+          affectedCanvases: [],
+          affectedTasks: [],
+          affectedProjects: [],
           linksOnSampleTasks: 0,
           checkinsOnSampleTasks: 0,
           dependenciesWithSampleTasks: 0,
@@ -5189,7 +5306,7 @@ export class SqliteCadenceRepository implements CadenceRepository {
         throw new AppError(
           409,
           'DEMO_CLEAR_CONFLICT',
-          'Cannot clear sample data because user-created records still reference sample projects, tasks, or members. Move or remove those references first to preserve all user data and author attribution.',
+          'Clear blocked: user-created records still reference sample data. Review the conflict guidance; records and author attribution have been preserved.',
           { conflicts }
         );
       }

@@ -241,17 +241,17 @@ export function TeamAccessView() {
           description="Add team members so you can assign project responsibilities and tasks."
         />
       ) : (
-        <div className="cadence-surface overflow-hidden">
-          <div className="flex flex-wrap items-end gap-2 p-3" style={{ borderBottom: '1px solid var(--border-default)' }}>
-            <label className="text-xs grow min-w-40">Search people<input type="search" className="cadence-input w-full mt-1" placeholder="Name or project responsibility" value={search} onChange={e => setSearch(e.target.value)} /></label>
-            <label className="text-xs">Availability<select className="cadence-input block mt-1" value={availability} onChange={e => setAvailability(e.target.value)}><option value="all">All availability</option>{Object.entries(AVAILABILITY_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
-            <label className="text-xs">Workload<select className="cadence-input block mt-1" value={capacity} onChange={e => setCapacity(e.target.value)}><option value="all">All workload</option><option value="has_bandwidth">Has bandwidth (estimated)</option><option value="overloaded">Overloaded</option><option value="full">Full</option><option value="balanced">Balanced</option><option value="waiting">Waiting review/QA</option><option value="unknown">Unknown estimates</option><option value="out_of_office">Out of office</option></select></label>
-            <button className="cadence-btn-secondary" onClick={() => { setSearch(''); setAvailability('all'); setCapacity('all'); }}>Clear</button>
+        <div className="cadence-surface overflow-hidden min-w-0 @container">
+          <div className="grid grid-cols-2 @min-[680px]:flex @min-[680px]:flex-wrap items-end gap-2 p-3 min-w-0" style={{ borderBottom: '1px solid var(--border-default)' }}>
+            <label className="text-xs col-span-2 @min-[680px]:grow min-w-0 @min-[680px]:min-w-40">Search people<input type="search" className="cadence-input cadence-tap-target w-full mt-1" placeholder="Name or project responsibility" value={search} onChange={e => setSearch(e.target.value)} /></label>
+            <label className="text-xs min-w-0">Availability<select className="cadence-input cadence-tap-target block mt-1 w-full" value={availability} onChange={e => setAvailability(e.target.value)}><option value="all">All availability</option>{Object.entries(AVAILABILITY_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
+            <label className="text-xs min-w-0">Workload<select className="cadence-input cadence-tap-target block mt-1 w-full" value={capacity} onChange={e => setCapacity(e.target.value)}><option value="all">All workload</option><option value="has_bandwidth">Has bandwidth (estimated)</option><option value="overloaded">Overloaded</option><option value="full">Full</option><option value="balanced">Balanced</option><option value="waiting">Waiting review/QA</option><option value="unknown">Unknown estimates</option><option value="out_of_office">Out of office</option></select></label>
+            <button type="button" className="cadence-btn-secondary col-span-2 @min-[680px]:col-auto" onClick={() => { setSearch(''); setAvailability('all'); setCapacity('all'); }}>Clear</button>
           </div>
           <p className="px-3 pt-2 text-xs" style={{ color: 'var(--ink-muted)' }}>Capacity estimates include active commitments, reserved review/QA rework and Ready work due within the next {NEAR_TERM_DAYS} days (including overdue items). They are not time-tracking figures.</p>
           <p className="px-3 pt-2 text-xs" style={{ color: 'var(--ink-muted)' }} aria-live="polite">{filteredMembers.length} of {data.members.length} teammates</p>
           {filteredMembers.length === 0 && <p className="p-4 text-sm">No matching teammates. Try adjusting the filters.</p>}
-          <div className="hidden md:block overflow-x-auto">
+          <div className="hidden @min-[960px]:block overflow-x-auto">
             <table className="cadence-table">
               <thead>
                 <tr>
@@ -346,35 +346,80 @@ export function TeamAccessView() {
             </table>
           </div>
 
-          <ul className="md:hidden divide-y divide-(--border-default)">
+          <ul className="min-w-0 @min-[960px]:hidden divide-y divide-(--border-default)" aria-label="Team members">
             {filteredMembers.map((m) => {
               const roles = data.rolesByMember[m.id] ?? [];
               const cap = data.capacityByMember[m.id];
+              const nameId = `team-card-name-${m.id}`;
+              const detailsId = `team-card-details-${m.id}`;
+              const identityId = `team-card-identity-${m.id}`;
+              const loadId = `team-card-load-${m.id}`;
               return (
-                <li key={m.id}>
+                <li key={m.id} className="min-w-0">
                   <button
                     type="button"
+                    aria-labelledby={nameId}
+                    aria-describedby={`${identityId} ${cap ? `${loadId} ` : ''}${detailsId}`}
                     onClick={() => {
                       setSelectedMemberId(m.id);
                       setAssignError(null);
                       setAssignMsg(null);
                     }}
-                    className="w-full text-left p-3.5 space-y-1.5 hover:bg-(--bg-hover)"
+                    className="block w-full min-w-0 text-left p-3.5 space-y-3 hover:bg-(--bg-hover) focus-visible:outline-2 focus-visible:-outline-offset-2"
+                    style={{ outlineColor: 'var(--accent-fill)' }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <MemberAvatar name={m.displayName} size="sm" />
-                        <div>
-                          <p className="text-xs font-semibold">{m.displayName}</p>
-                          <p className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>{AVAILABILITY_LABELS[m.availabilityStatus]}</p>
-                        </div>
-                      </div>
-                      {cap ? <LoadBandBadge band={cap.loadBand} /> : null}
-                    </div>
-                    {cap && cap.unestimatedActiveCount > 0 && <p className="text-[11px]" style={{ color: 'var(--status-warn-text)' }}>Estimate incomplete ({cap.unestimatedActiveCount} tasks)</p>}
-                    <p className="text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
-                      {roles.length === 0 ? 'No project assigned' : roles.map((r) => `${r.projectKey}: ${formatRoleNames(r)}`).join(' · ')}
-                    </p>
+                    <span className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                      <span className="flex flex-1 min-w-0 items-start gap-2.5">
+                        <MemberAvatar name={m.displayName} size="md" />
+                        <span className="min-w-0 flex-1 space-y-0.5">
+                          <span id={nameId} className="block text-sm font-semibold [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{m.displayName}<span className="sr-only">, open teammate details</span></span>
+                          <span id={identityId} className="block space-y-0.5">
+                            <span className="block text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--ink-secondary)' }}>{m.title ? `${m.title} · ` : ''}{WORKSPACE_ROLE_LABELS[m.workspaceRole]}</span>
+                            <span className="block text-xs" style={{ color: 'var(--ink-muted)' }}>{m.authUserId ? 'Active account' : 'Planning profile'}</span>
+                          </span>
+                        </span>
+                      </span>
+                      {cap ? <span id={loadId}><LoadBandBadge band={cap.loadBand} /></span> : null}
+                    </span>
+                    <span id={detailsId} className="block space-y-2.5 text-xs min-w-0">
+                      <span className="flex flex-wrap items-center gap-x-3 gap-y-1" style={{ color: 'var(--ink-secondary)' }}>
+                        <span><span className="font-medium">Availability:</span> {AVAILABILITY_LABELS[m.availabilityStatus]}</span>
+                        {!cap && <span>Read-only viewer</span>}
+                      </span>
+                      <span className="block min-w-0">
+                        <span className="block mb-0.5 font-medium" style={{ color: 'var(--ink-muted)' }}>Projects & roles</span>
+                        <span className="block [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>
+                          {roles.length === 0 ? 'No project assigned' : roles.map((r) => `${r.projectKey}: ${formatRoleNames(r)}`).join(' · ')}
+                        </span>
+                      </span>
+                      {cap ? (
+                        <span className="block pt-2 space-y-2" style={{ borderTop: '1px solid var(--border-default)' }}>
+                          <span className="block min-w-0">
+                            <span className="block font-medium mb-0.5" style={{ color: 'var(--ink-muted)' }}>Current work</span>
+                            <span className="flex flex-wrap gap-x-3 gap-y-1 tabular-nums" style={{ color: 'var(--ink-primary)' }}>
+                              <span>{cap.activeInProgressCount} active</span>
+                              <span>{cap.waitingReviewQaCount} waiting</span>
+                              <span>{cap.reviewQueueCount + cap.qaQueueCount} queue</span>
+                              {cap.upcomingDeadlineCount > 0 ? <span>{cap.upcomingDeadlineCount} due soon</span> : null}
+                            </span>
+                          </span>
+                          <span className="block min-w-0">
+                            <span className="block font-medium mb-0.5" style={{ color: 'var(--ink-muted)' }}>Weekly capacity (est.)</span>
+                            <span className="flex flex-wrap items-baseline gap-x-3 gap-y-1 tabular-nums">
+                              <span className="font-semibold" style={{ color: 'var(--ink-primary)' }}>{cap.committedHours}h / {cap.effectiveCapacityHours}h</span>
+                              <span style={{ color: cap.remainingCapacityHours < 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}>
+                                {cap.remainingCapacityHours >= 0
+                                  ? cap.unestimatedActiveCount > 0 ? `~${cap.remainingCapacityHours}h before unknown work` : `~${cap.remainingCapacityHours}h free`
+                                  : `${Math.abs(cap.remainingCapacityHours)}h over`}
+                              </span>
+                            </span>
+                            {cap.unestimatedActiveCount > 0 ? (
+                              <span className="block mt-1" style={{ color: 'var(--status-warn-text)' }}>+{cap.unestimatedActiveCount} unestimated {cap.unestimatedActiveCount === 1 ? 'task' : 'tasks'}</span>
+                            ) : null}
+                          </span>
+                        </span>
+                      ) : null}
+                    </span>
                   </button>
                 </li>
               );

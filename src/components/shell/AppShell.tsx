@@ -7,6 +7,7 @@ import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type React
 import { WORKSPACE_ROLE_LABELS } from '@/domain/types';
 import {
   CloseIcon,
+  CanvasIcon,
   DashboardIcon,
   MenuIcon,
   MyWorkIcon,
@@ -25,6 +26,7 @@ import { CadenceWordmark } from '@/components/ui/CadenceMark';
 import { MemberAvatar } from '@/components/ui/MemberAvatar';
 import { SetupWizard } from '@/features/onboarding/SetupWizard';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
+import { hasUnsavedCanvasDrafts } from '@/features/canvas/canvas-drafts';
 import { CreateTaskModal } from '@/features/tasks/CreateTaskModal';
 import { TaskDetailDrawer } from '@/features/tasks/TaskDetailDrawer';
 import { SessionProvider, useSession } from './SessionProvider';
@@ -32,6 +34,7 @@ import { SessionProvider, useSession } from './SessionProvider';
 const NAV_ITEMS = [
   { href: '/overview', label: 'Overview', Icon: DashboardIcon },
   { href: '/projects', label: 'Projects', Icon: ProjectsIcon },
+  { href: '/canvas', label: 'Canvas', Icon: CanvasIcon },
   { href: '/my-work', label: 'My Work', Icon: MyWorkIcon },
   { href: '/team', label: 'Team', Icon: TeamIcon },
   { href: '/settings', label: 'Settings', Icon: SettingsIcon },
@@ -156,6 +159,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   }, [mobileNavOpen]);
 
   const handlePersonaChange = async (memberId: string) => {
+    if (hasUnsavedCanvasDrafts() && !window.confirm('Switch accounts and discard pending canvas drafts?')) return;
     setSwitchingPersona(true);
     try {
       await switchDemoActor(memberId);
@@ -165,6 +169,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   };
 
   const signOut = async () => {
+    if (hasUnsavedCanvasDrafts() && !window.confirm('Sign out and discard pending canvas drafts?')) return;
     setSigningOut(true);
     setSignOutError(null);
     beginSessionChange();
@@ -423,7 +428,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
         {signOutError ? <p className="px-4 py-2 text-xs" role="alert" style={{ color: 'var(--status-danger-text)' }}>{signOutError}</p> : null}
 
         <main ref={contentScrollRef} className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden">
-          <div className="cadence-main-content p-4 lg:p-6 max-w-360 w-full mx-auto min-w-0">
+          <div className={"cadence-main-content p-4 lg:p-6 max-w-360 w-full mx-auto min-w-0" + (pathname.startsWith('/canvas/') ? ' canvas-main-content' : '')}>
           {!session && loading ? <LoadingState label="Loading workspace..." /> : !session && sessionError ? <ErrorState message={sessionError} onRetry={() => void refreshSession()} /> : session?.mode === 'unconfigured' ? (
             <div
               className="cadence-surface p-6 max-w-2xl mx-auto mt-8"

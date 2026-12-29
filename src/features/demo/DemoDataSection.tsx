@@ -1,9 +1,11 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { getDemoClearGuidance } from '@/domain/demo-clear-guidance';
 
 import type { DemoClearResult, DemoDataStatus, DemoLoadResult } from '@/domain/types';
-import { apiRequest } from '@/lib/api-client';
+import { ApiClientError, apiRequest } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { DemoTag } from '@/components/ui/Badges';
 import { ModalDialog } from '@/components/ui/ModalDialog';
@@ -17,7 +19,7 @@ export function DemoDataSection() {
 
   const [status, setStatus] = useState<DemoDataStatus | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [busy, setBusy] = useState<'load' | 'clear' | null>(null);
+  const [busy, setBusy] = useState<'load' | 'clear' | 'check' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -65,6 +67,18 @@ export function DemoDataSection() {
     }
   };
 
+  const handleRecheck = async () => {
+    setBusy('check');
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await apiRequest<DemoDataStatus>('/api/demo/status');
+      setStatus(next);
+      if (!next.clearConflicts.hasConflicts) setNotice('No conflicts were found. You can now review and confirm clearing sample data.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Unable to recheck conflicts.'); }
+    finally { setBusy(null); }
+  };
+
   const handleConfirmClear = async () => {
     setBusy('clear');
     setError(null);
@@ -86,8 +100,16 @@ export function DemoDataSection() {
       await refreshSession();
       notifyDataChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to clear sample data.');
-      setConfirmOpen(false);
+      if (err instanceof ApiClientError && err.code === 'DEMO_CLEAR_CONFLICT') {
+        // Changes may have been made in another browser tab after the preview.
+        // Keep the action blocked and fetch current guidance; never retry automatically.
+        try { setStatus(await apiRequest<DemoDataStatus>('/api/demo/status')); }
+        catch { setStatus(null); setConfirmOpen(false); }
+        setError('Clear was blocked because another reference exists. No records were removed. Review the updated guidance.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to clear sample data.');
+        setConfirmOpen(false);
+      }
     } finally {
       setBusy(null);
     }
@@ -98,6 +120,8 @@ export function DemoDataSection() {
   const conflicts = status?.clearConflicts;
   const hasSamples = Boolean(status?.hasSampleData);
   const hasConflicts = Boolean(conflicts?.hasConflicts);
+  const conflictGroups = conflicts ? getDemoClearGuidance(conflicts) : [];
+  const preserveWorkspace = conflictGroups.some(group => group.preserveHistory);
 
   return (
     <section
@@ -131,9 +155,9 @@ export function DemoDataSection() {
             type="button"
             disabled={busy !== null || !hasSamples}
             onClick={() => setConfirmOpen(true)}
-            className="cadence-btn-danger text-xs"
+            className={hasConflicts ? 'cadence-btn-secondary text-xs' : 'cadence-btn-danger text-xs'}
           >
-            {busy === 'clear' ? 'Clearing...' : 'Clear sample data'}
+            {busy === 'clear' ? 'Clearing...' : hasConflicts ? 'Review clear conflicts' : 'Clear sample data'}
           </button>
         </div>
       </div>
@@ -160,6 +184,8 @@ export function DemoDataSection() {
           </span>
         </div>
       ) : null}
+
+      {hasConflicts && <p className="text-xs px-3 py-2 rounded" style={{ backgroundColor: 'var(--status-warn-bg)', border: '1px solid var(--status-warn-border)', color: 'var(--status-warn-text)' }}>Clearing is currently blocked to protect your work. Review the conflicts for suggested next steps.</p>}
 
       {error ? (
         <p
@@ -192,12 +218,12 @@ export function DemoDataSection() {
       <ModalDialog
         open={confirmOpen}
         onClose={() => {
-          if (busy !== 'clear') setConfirmOpen(false);
+          if (busy === null) setConfirmOpen(false);
         }}
         title={hasConflicts ? 'Cannot clear sample data yet' : 'Clear sample data?'}
         description={
           hasConflicts
-            ? 'User-created records currently reference sample projects, tasks, or members.'
+            ? 'Your work still references sample records. Cadence will not delete or detach any of those records.'
             : 'This removes only seeded sample records and preserves all user-created data.'
         }
       >
@@ -215,14 +241,37 @@ export function DemoDataSection() {
               <p className="font-semibold">
                 Clear is blocked to prevent losing user-created data or rewriting author attribution.
               </p>
-              <ul className="list-disc pl-5 space-y-0.5">
-                {conflicts?.examples.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-              <p>
-                Move or remove these user-created references first, then try clearing sample data again.
-              </p>
+              <p>Nothing has been changed. Counts below represent references and may overlap.</p>
+              {conflictGroups.map(group => (
+                <section key={group.id} className="p-3 rounded space-y-2" style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-default)', color: 'var(--ink-primary)' }}>
+                  <h3 className="font-semibold">{group.title}</h3>
+                  <ul className="list-disc pl-5 space-y-1">
+                    {group.counts.map(row => <li key={row.label}>{row.count} · {row.label}</li>)}
+                  </ul>
+                  <p style={{ color: 'var(--ink-secondary)' }}>{group.guidance}</p>
+                  {group.links.length > 0 && <div className="flex flex-wrap items-center gap-3">
+                    {group.links.map(link => <Link key={link.href} href={link.href} onClick={() => setConfirmOpen(false)} className="text-xs underline" style={{ color: 'var(--accent-text)' }}>{link.label}</Link>)}
+                  </div>}
+                </section>
+              ))}
+              {(conflicts?.affectedTasks.length || conflicts?.affectedProjects.length || conflicts?.affectedCanvases.length) ? (
+                <div className="p-3 rounded space-y-2" style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-default)', color: 'var(--ink-primary)' }}>
+                  <h3 className="font-semibold">Affected records (examples)</h3>
+                  <p style={{ color: 'var(--ink-muted)' }}>Open a record to inspect it. These links do not modify data.</p>
+                  <ul className="space-y-1">
+                    {conflicts?.affectedTasks.map(task => <li key={task.id}><Link href={`/projects/${encodeURIComponent(task.projectId)}?tab=tasks&task=${encodeURIComponent(task.id)}`} onClick={() => setConfirmOpen(false)} className="underline" style={{ color: 'var(--accent-text)' }}>Task {task.key}</Link></li>)}
+                    {conflicts?.affectedProjects.map(project => <li key={project.id}><Link href={`/projects/${encodeURIComponent(project.id)}?tab=responsibilities`} onClick={() => setConfirmOpen(false)} className="underline" style={{ color: 'var(--accent-text)' }}>{project.key}: {project.name}</Link></li>)}
+                    {conflicts?.affectedCanvases.map(canvas => <li key={canvas.id}><Link href={`/canvas/${encodeURIComponent(canvas.id)}`} onClick={() => setConfirmOpen(false)} className="underline" style={{ color: 'var(--accent-text)' }}>Canvas: {canvas.title}</Link></li>)}
+                  </ul>
+                </div>
+              ) : null}
+              {preserveWorkspace && (
+                <details className="p-3 rounded space-y-2" style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-default)', color: 'var(--ink-primary)' }}>
+                  <summary className="font-semibold cursor-pointer">Start a separate clean local test workspace</summary>
+                  <p style={{ color: 'var(--ink-secondary)' }}>Keep this database and its history unchanged. For local developer testing only, stop the local server and configure a new, unused SQLite file path, for example <code className="wrap-break-word">CADENCE_SQLITE_PATH=.data/cadence-clean-test.sqlite</code>. Restart in local demo mode. The fresh file initially contains samples; clear it before creating test records. Never overwrite or delete the original database, and do not use this procedure on hosted workspaces.</p>
+                </details>
+              )}
+              {conflicts && conflicts.examples.length > 0 && <details><summary className="cursor-pointer">Additional conflict examples</summary><ul className="list-disc pl-5 mt-2">{conflicts.examples.map(item => <li key={item}>{item}</li>)}</ul></details>}
             </div>
           ) : (
             <div
@@ -264,22 +313,24 @@ export function DemoDataSection() {
           <div className="flex justify-end gap-2 pt-2" style={{ borderTop: '1px solid var(--border-default)' }}>
             <button
               type="button"
-              disabled={busy === 'clear'}
+              disabled={busy !== null}
               onClick={() => setConfirmOpen(false)}
               className="cadence-btn-secondary"
             >
               {hasConflicts ? 'Close' : 'Cancel'}
             </button>
-            {!hasConflicts ? (
+            {hasConflicts ? (
+              <button type="button" disabled={busy !== null} onClick={() => void handleRecheck()} className="cadence-btn-primary">{busy === 'check' ? 'Checking...' : 'Recheck conflicts'}</button>
+            ) : (
               <button
                 type="button"
-                disabled={busy === 'clear'}
+                disabled={busy !== null || !status?.hasSampleData}
                 onClick={() => void handleConfirmClear()}
                 className="cadence-btn-danger"
               >
                 {busy === 'clear' ? 'Clearing...' : 'Confirm Clear Sample Data'}
               </button>
-            ) : null}
+            )}
           </div>
         </div>
       </ModalDialog>

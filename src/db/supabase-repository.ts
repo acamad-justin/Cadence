@@ -1,3 +1,4 @@
+import { SupabaseCanvasStore } from './canvas-store';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { calculateMemberCapacity } from '@/domain/capacity';
@@ -213,7 +214,8 @@ async function readAllRows<T>(query: {
  * acts as a second defense boundary behind application permission checks.
  */
 export class SupabaseCadenceRepository implements CadenceRepository {
-  constructor(private readonly client: SupabaseClient) {}
+  readonly canvas: SupabaseCanvasStore;
+  constructor(private readonly client: SupabaseClient) { this.canvas = new SupabaseCanvasStore(client); }
 
   private throwOnError(error: { message: string; code?: string } | null, fallbackStatus = 500): void {
     if (!error) return;

@@ -148,7 +148,7 @@ export function ExecutiveDashboard() {
 
   if (loading) return <LoadingState label="Loading project overview..." />;
   if (error) return <ErrorState message={error} onRetry={() => void load()} />;
-  if (!data) return <EmptyState title="No workspace data" description="Create a project to begin tracking work." />;
+  if (!data) return <EmptyState title="No workspace data" description={isAdminOrLead ? "Create a project to begin tracking work." : "Workspace data is not available yet."} />;
 
   if (!data.workspace.onboardingCompletedAt && isAdminOrLead) {
     return <SetupWizard onFinished={() => void load()} />;

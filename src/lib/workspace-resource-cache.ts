@@ -123,6 +123,7 @@ export function resourceForNavigation(href: string) {
   const path = href.split('?')[0] ?? '';
   if (path === '/overview') return '/api/dashboard';
   if (path === '/projects') return '/api/projects';
+  if (path === '/canvas') return '/api/canvas';
   if (path === '/my-work') return '/api/my-work';
   if (path === '/team') return '/api/team';
   if (path === '/settings') return '/api/team?view=directory';

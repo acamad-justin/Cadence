@@ -18,6 +18,7 @@ export function actorResourceScope(actor: { workspaceId: string; id: string; wor
 
 export async function apiRequest<T>(url: string, init?: RequestInit, expectedScope?: string): Promise<T> {
   const headers = new Headers(init?.headers);
+  if (expectedScope) headers.set('X-Cadence-Expected-Scope', expectedScope);
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }

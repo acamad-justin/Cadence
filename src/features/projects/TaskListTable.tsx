@@ -7,8 +7,8 @@ import { BlockedBadge, PriorityBadge, StatusBadge } from '@/components/ui/Badges
 
 export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; onOpenTask: (id: string) => void }) {
   return (
-    <div className="cadence-task-list cadence-surface">
-      <div className="cadence-task-list-scroll hidden md:block" role="region" aria-label="Task list table" tabIndex={0}>
+    <div className="cadence-task-list cadence-surface min-w-0 @container">
+      <div className="cadence-task-list-scroll hidden @min-[880px]:block" role="region" aria-label="Task list table" tabIndex={0}>
         <table className="cadence-table min-w-215">
           <thead>
             <tr>
@@ -82,22 +82,22 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
         </table>
       </div>
 
-      <ul className="cadence-task-list-scroll md:hidden divide-y divide-(--border-default)" aria-label="Task list" tabIndex={0}>
+      <ul className="cadence-task-list-scroll min-w-0 @min-[880px]:hidden divide-y divide-(--border-default)" aria-label="Task list" tabIndex={0}>
         {tasks.map((t) => (
-          <li key={t.id} className="p-3.5 space-y-1.5">
-            <div className="flex items-start justify-between gap-2">
+          <li key={t.id} className="p-3.5 space-y-2.5 min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => onOpenTask(t.id)}
-                className="text-left text-xs font-medium hover:underline"
-                style={{ color: 'var(--ink-primary)' }}
+                className="min-w-0 basis-40 grow text-left min-h-11 text-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 [overflow-wrap:anywhere]"
+                style={{ color: 'var(--ink-primary)', outlineColor: 'var(--accent-fill)' }}
               >
-                <span className="tabular-nums mr-1" style={{ color: 'var(--accent-text)' }}>
+                <span className="block tabular-nums text-xs font-semibold mb-0.5" style={{ color: 'var(--accent-text)' }}>
                   {t.key}
                 </span>
                 {t.title}
               </button>
-              <StatusBadge status={t.status} />
+              <div className="shrink-0 pt-0.5"><StatusBadge status={t.status} /></div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <PriorityBadge priority={t.priority} />
@@ -115,13 +115,33 @@ export function TaskListTable({ tasks, onOpenTask }: { tasks: TaskListItem[]; on
                 </span>
               ) : null}
             </div>
-            <div className="flex flex-wrap justify-between gap-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-              <span>{t.phaseTitle ?? 'Unplanned'} · {t.primaryOwner?.displayName ?? 'Unassigned'}</span>
-              <span className="tabular-nums">
-                {t.estimatedHours !== null ? formatEstimate(t.estimatedHours, t.estimateUnit) : 'Not set'}
-                {t.dueDate ? ` · ${formatShortDate(t.dueDate)}` : ''}
-              </span>
-            </div>
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-2 pt-2 text-xs" style={{ borderTop: '1px solid var(--border-default)' }}>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>Phase</dt>
+                <dd className="mt-0.5 [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.phaseTitle ?? 'Unplanned'}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>Owner / role</dt>
+                <dd className="mt-0.5 [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.primaryOwner?.displayName ?? 'Unassigned'}</dd>
+                {t.responsibleRoleName ? <dd className="[overflow-wrap:anywhere]" style={{ color: t.responsibleRoleVacant ? 'var(--status-warn-text)' : 'var(--ink-secondary)' }}>{t.responsibleRoleName}{t.responsibleRoleVacant ? ' (vacant)' : ''}</dd> : null}
+              </div>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>Reviewer</dt>
+                <dd className="mt-0.5 [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.reviewer?.displayName ?? 'Not assigned'}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>QA owner</dt>
+                <dd className="mt-0.5 [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.qaOwner?.displayName ?? 'Not assigned'}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>Estimate</dt>
+                <dd className="mt-0.5 tabular-nums [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.estimatedHours !== null ? formatEstimate(t.estimatedHours, t.estimateUnit) : 'Not set'}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="font-medium" style={{ color: 'var(--ink-muted)' }}>Due</dt>
+                <dd className="mt-0.5 tabular-nums [overflow-wrap:anywhere]" style={{ color: 'var(--ink-primary)' }}>{t.dueDate ? formatShortDate(t.dueDate) : 'Not set'}</dd>
+              </div>
+            </dl>
           </li>
         ))}
       </ul>

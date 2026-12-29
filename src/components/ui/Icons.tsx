@@ -13,6 +13,10 @@ export function DashboardIcon({ className = 'w-4 h-4' }: IconProps) {
   );
 }
 
+export function CanvasIcon({ className = 'w-4 h-4' }: IconProps) {
+  return <svg className={className} viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.4"/><path d="M4.5 10 7 6.5 9 9 11.5 5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg>;
+}
+
 export function ProjectsIcon({ className = 'w-4 h-4' }: IconProps) {
   return (
     <svg className={className} viewBox="0 0 16 16" fill="none" aria-hidden="true">

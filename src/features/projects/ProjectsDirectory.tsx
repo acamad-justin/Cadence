@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 
-import { PROJECT_ROLE_LABELS, PROJECT_LIFECYCLE_LABELS, PROJECT_HEALTH_LABELS, type ProjectSummary } from '@/domain/types';
+import { PROJECT_LIFECYCLE_LABELS, PROJECT_HEALTH_LABELS, type ProjectSummary } from '@/domain/types';
+import { projectDirectoryCopy, projectDirectoryRole } from '@/domain/project-directory';
 import { apiRequest, formatShortDate } from '@/lib/api-client';
 import { useSession } from '@/components/shell/SessionProvider';
 import { useWorkspaceResource } from '@/lib/use-workspace-resource';
@@ -15,10 +16,6 @@ import { ModalDialog } from '@/components/ui/ModalDialog';
 import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
 
 const initialFilters = { search: '', lifecycle: 'all', health: 'all', sort: 'name', page: 1, size: 10 };
-function roleLabel(project: ProjectSummary) {
-  return project.actorRoleNames?.length ? project.actorRoleNames.join(', ') :
-    project.actorProjectRole ? PROJECT_ROLE_LABELS[project.actorProjectRole] : 'Workspace member';
-}
 
 export function ProjectsDirectory() {
   const router = useRouter();
@@ -26,8 +23,9 @@ export function ProjectsDirectory() {
   const { data: projectData, loading, error, load } = useWorkspaceResource<ProjectSummary[]>('/api/projects');
   const projects = useMemo(() => projectData ?? [], [projectData]);
 
-  const canCreate =
-    session?.actor?.workspaceRole === 'admin' || session?.actor?.workspaceRole === 'lead';
+  const access = session?.actor?.workspaceRole ?? 'viewer';
+  const canCreate = access === 'admin' || access === 'lead';
+  const copy = projectDirectoryCopy(canCreate);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [filters, setFilters] = useState(initialFilters);
@@ -53,13 +51,13 @@ export function ProjectsDirectory() {
   const updateFilters = (next: Partial<typeof initialFilters>) => setFilters(previous => ({ ...previous, page: 1, ...next }));
   const filteredProjects = useMemo(() => {
     const query = filters.search.toLowerCase().trim();
-    return projects.filter(p => (!query || [p.name, p.key, p.summary, roleLabel(p)].some(s => s.toLowerCase().includes(query))) &&
+    return projects.filter(p => (!query || [p.name, p.key, p.summary, projectDirectoryRole(p, access)].some(s => s.toLowerCase().includes(query))) &&
       (filters.lifecycle === 'all' || p.lifecycleStage === filters.lifecycle) &&
       (filters.health === 'all' || p.healthSummary.health === filters.health))
       .sort((a, b) => filters.sort === 'date' ? (a.targetDate ?? '9999').localeCompare(b.targetDate ?? '9999') :
         filters.sort === 'attention' ? b.healthSummary.blockedCount + b.healthSummary.overdueCount - a.healthSummary.blockedCount - a.healthSummary.overdueCount :
         a.name.localeCompare(b.name));
-  }, [projects, filters]);
+  }, [projects, filters, access]);
   const pageCount = Math.max(1, Math.ceil(filteredProjects.length / filters.size));
   const page = Math.min(filters.page, pageCount);
   const visibleProjects = filteredProjects.slice((page - 1) * filters.size, page * filters.size);
@@ -124,7 +122,7 @@ export function ProjectsDirectory() {
             Projects
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
-            Find a project, check progress, or start a new plan.
+            {copy.subtitle}
           </p>
         </div>
         {canCreate ? (
@@ -138,7 +136,7 @@ export function ProjectsDirectory() {
       {projects.length === 0 ? (
         <EmptyState
           title="No projects yet"
-          description="Create your first project to organize milestones, team responsibilities, and tasks."
+          description={copy.emptyDescription}
           action={
             canCreate ? (
               <button type="button" onClick={() => setCreateOpen(true)} className="cadence-btn-primary text-xs">
@@ -151,7 +149,7 @@ export function ProjectsDirectory() {
       ) : (
         <div className="cadence-surface overflow-hidden">
           <div className="p-3 flex flex-wrap items-end gap-2" style={{ borderBottom: '1px solid var(--border-default)' }}>
-            <label className="grow min-w-40 text-xs">Search projects<input className="cadence-input w-full mt-1" type="search" placeholder="Name, key, or responsibility" value={filters.search} onChange={e => updateFilters({ search: e.target.value })} /></label>
+            <label className="grow min-w-40 text-xs">Search projects<input className="cadence-input w-full mt-1" type="search" placeholder="Name, key, role, or access" value={filters.search} onChange={e => updateFilters({ search: e.target.value })} /></label>
             <label className="text-xs">Lifecycle<select className="cadence-input block mt-1" value={filters.lifecycle} onChange={e => updateFilters({ lifecycle: e.target.value })}><option value="all">All stages</option>{Object.entries(PROJECT_LIFECYCLE_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
             <label className="text-xs">Health<select className="cadence-input block mt-1" value={filters.health} onChange={e => updateFilters({ health: e.target.value })}><option value="all">All health</option>{Object.entries(PROJECT_HEALTH_LABELS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}</select></label>
             <label className="text-xs">Sort by<select className="cadence-input block mt-1" value={filters.sort} onChange={e => updateFilters({ sort: e.target.value })}><option value="name">Name</option><option value="date">Target date</option><option value="attention">Needs attention</option></select></label>
@@ -164,7 +162,7 @@ export function ProjectsDirectory() {
                 <tr>
                   <th>Project</th>
                   <th>Health</th>
-                  <th>Your Role</th>
+                  <th>Your role / access</th>
                   <th>Progress</th>
                   <th>Target Date</th>
                   <th>Next Milestone</th>
@@ -193,7 +191,7 @@ export function ProjectsDirectory() {
                       </td>
                       <td><HealthBadge health={hs.health} /><div className="text-[11px] mt-1" style={{ color: 'var(--ink-muted)' }}>{PROJECT_LIFECYCLE_LABELS[p.lifecycleStage]}</div></td>
                       <td className="text-xs whitespace-nowrap" style={{ color: 'var(--ink-secondary)' }}>
-                        {roleLabel(p)}
+                        {projectDirectoryRole(p, access)}
                       </td>
                       <td>
                         <CadenceProgressRail done={hs.doneTasks} total={hs.totalTasks} blocked={hs.blockedCount} compact />
@@ -233,7 +231,7 @@ export function ProjectsDirectory() {
                   <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     <span>{PROJECT_LIFECYCLE_LABELS[p.lifecycleStage]}</span>
                     <span>{hs.totalTasks === 0 ? 'No tasks yet' : `${hs.doneTasks}/${hs.totalTasks} done`}</span>
-                    <span>{roleLabel(p)}</span>
+                    <span>{projectDirectoryRole(p, access)}</span>
                     {hs.blockedCount > 0 ? <span style={{ color: 'var(--status-danger-text)' }}>{hs.blockedCount} blocked</span> : null}
                     {hs.overdueCount > 0 ? <span style={{ color: 'var(--status-warn-text)' }}>{hs.overdueCount} overdue</span> : null}
                   </div>
@@ -254,7 +252,7 @@ export function ProjectsDirectory() {
       )}
 
       <ModalDialog
-        open={createOpen}
+        open={createOpen && canCreate}
         onClose={() => setCreateOpen(false)}
         title="Create Project"
         description="Only workspace Admins and Leads can create new projects."

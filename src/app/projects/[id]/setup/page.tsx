@@ -10,7 +10,7 @@ export default async function ProjectSetupPage({
   const { id } = await params;
   return (
     <Suspense fallback={<LoadingState label="Loading project setup..." />}>
-      <ProjectLaunchWizard projectId={id} />
+      <ProjectLaunchWizard key={id} projectId={id} />
     </Suspense>
   );
 }

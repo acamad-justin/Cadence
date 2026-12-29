@@ -6,6 +6,7 @@ import type { SessionPayload } from '@/domain/types';
 import { actorResourceScope, apiRequest } from '@/lib/api-client';
 import { WorkspaceResourceCache, resourceForNavigation } from '@/lib/workspace-resource-cache';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
+import { clearCanvasDrafts } from '@/features/canvas/canvas-drafts';
 
 export type TaskFocusSection = 'extensions' | 'review' | 'dependencies' | 'gates' | null;
 
@@ -58,6 +59,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     sessionEpoch.current++;
     actorRef.current = null;
     resourceCache.setScope(null);
+    clearCanvasDrafts();
     setSession(null);
     setLoading(true);
     setOpenTaskId(null);
@@ -77,6 +79,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const next = actorResourceScope(data.actor);
       if (previous !== next) {
         resourceCache.setScope(next);
+        clearCanvasDrafts();
         setOpenTaskId(null);
         setOpenTaskFocusSection(null);
         setCreateTaskModalOpen(false);
@@ -101,6 +104,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     window.addEventListener('cadence:session-invalid', invalid);
     const mutation = (event: Event) => {
       const url = (event as CustomEvent<string>).detail;
+      if (url.startsWith('/api/canvas')) {
+        resourceCache.invalidate(key => key === '/api/canvas' || key.startsWith('/api/canvas/task/'));
+        return;
+      }
       if (url === '/api/inbox') {
         resourceCache.invalidate(key => key === '/api/inbox');
         return;
