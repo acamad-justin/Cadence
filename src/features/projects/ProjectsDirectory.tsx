@@ -1,0 +1,309 @@
+'use client';
+
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+
+import { PROJECT_ROLE_LABELS, type ProjectSummary } from '@/domain/types';
+import { apiRequest, formatShortDate } from '@/lib/api-client';
+import { useSession } from '@/components/shell/SessionProvider';
+import { DemoTag, HealthBadge } from '@/components/ui/Badges';
+import { CadenceProgressRail } from '@/components/ui/CadenceMark';
+import { PlusIcon } from '@/components/ui/Icons';
+import { ModalDialog } from '@/components/ui/ModalDialog';
+import { EmptyState, ErrorState, LoadingState } from '@/components/ui/StateViews';
+
+export function ProjectsDirectory() {
+  const router = useRouter();
+  const { session, dataVersion, notifyDataChanged } = useSession();
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const canCreate =
+    session?.actor?.workspaceRole === 'admin' || session?.actor?.workspaceRole === 'lead';
+
+  const [createOpen, setCreateOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('create') === '1' && canCreate) {
+      Promise.resolve().then(() => setCreateOpen(true));
+    }
+  }, [canCreate]);
+
+  const [key, setKey] = useState('');
+  const [name, setName] = useState('');
+  const [summary, setSummary] = useState('');
+  const [targetDate, setTargetDate] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const list = await apiRequest<ProjectSummary[]>('/api/projects');
+      setProjects(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load projects.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<ProjectSummary[]>('/api/projects')
+      .then((list) => {
+        if (!active) return;
+        setError(null);
+        setProjects(list);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Unable to load projects.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [dataVersion]);
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    setSubmitting(true);
+    try {
+      const created = await apiRequest<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          key: key.toUpperCase(),
+          name,
+          summary,
+          targetDate: targetDate || null,
+        }),
+      });
+      setKey('');
+      setName('');
+      setSummary('');
+      setTargetDate('');
+      setCreateOpen(false);
+      notifyDataChanged();
+      router.push(`/projects/${created.id}/setup`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to create project.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (loading) return <LoadingState label="Loading projects..." />;
+  if (error) return <ErrorState message={error} onRetry={() => void load()} />;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-editorial text-3xl font-medium leading-tight" style={{ color: 'var(--ink-primary)' }}>
+            Projects
+          </h1>
+          <p className="text-sm mt-1" style={{ color: 'var(--ink-secondary)' }}>
+            Dynamic project-level roles keep ownership flexible across teams without changing workspace access level.
+          </p>
+        </div>
+        {canCreate ? (
+          <button type="button" onClick={() => setCreateOpen(true)} className="cadence-btn-primary">
+            <PlusIcon className="w-3.5 h-3.5" />
+            <span>New Project</span>
+          </button>
+        ) : null}
+      </div>
+
+      {projects.length === 0 ? (
+        <EmptyState
+          title="No projects yet"
+          description="Create your first project to organize milestones, team responsibilities, and tasks."
+          action={
+            canCreate ? (
+              <button type="button" onClick={() => setCreateOpen(true)} className="cadence-btn-primary text-xs">
+                <PlusIcon className="w-3.5 h-3.5" />
+                <span>Create Project</span>
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="cadence-surface overflow-hidden">
+          <div className="hidden md:block overflow-x-auto">
+            <table className="cadence-table">
+              <thead>
+                <tr>
+                  <th>Project</th>
+                  <th>Health</th>
+                  <th>Your Role</th>
+                  <th>Progress</th>
+                  <th>Target Date</th>
+                  <th>Next Milestone</th>
+                  <th className="text-right">Blocked</th>
+                  <th className="text-right">Overdue</th>
+                </tr>
+              </thead>
+              <tbody>
+                {projects.map((p) => {
+                  const hs = p.healthSummary;
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <div className="flex items-center gap-2">
+                          <Link href={`/projects/${p.id}`} className="font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
+                            <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                              {p.key}
+                            </span>
+                            {p.name}
+                          </Link>
+                          {p.isDemo ? <DemoTag /> : null}
+                        </div>
+                        <p className="text-[11px] mt-0.5 max-w-85" style={{ color: 'var(--ink-secondary)' }}>
+                          {p.summary}
+                        </p>
+                      </td>
+                      <td><HealthBadge health={hs.health} /></td>
+                      <td className="text-xs whitespace-nowrap" style={{ color: 'var(--ink-secondary)' }}>
+                        {p.actorProjectRole ? PROJECT_ROLE_LABELS[p.actorProjectRole] : 'Workspace member'}
+                      </td>
+                      <td>
+                        <CadenceProgressRail done={hs.doneTasks} total={hs.totalTasks} blocked={hs.blockedCount} compact />
+                      </td>
+                      <td className="font-mono-tabular text-xs whitespace-nowrap">{formatShortDate(p.targetDate)}</td>
+                      <td className="text-xs whitespace-nowrap">
+                        {p.nextMilestone ? `${p.nextMilestone.title} (${formatShortDate(p.nextMilestone.targetDate)})` : 'None'}
+                      </td>
+                      <td className="text-right font-mono-tabular text-xs" style={{ color: hs.blockedCount > 0 ? 'var(--status-danger-text)' : 'var(--ink-secondary)' }}>
+                        {hs.blockedCount}
+                      </td>
+                      <td className="text-right font-mono-tabular text-xs" style={{ color: hs.overdueCount > 0 ? 'var(--status-warn-text)' : 'var(--ink-secondary)' }}>
+                        {hs.overdueCount}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <ul className="md:hidden divide-y divide-(--border-default)">
+            {projects.map((p) => {
+              const hs = p.healthSummary;
+              return (
+                <li key={p.id} className="p-3.5 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <Link href={`/projects/${p.id}`} className="text-sm font-semibold hover:underline" style={{ color: 'var(--ink-primary)' }}>
+                      <span className="font-mono-tabular text-xs mr-1.5" style={{ color: 'var(--accent-text)' }}>
+                        {p.key}
+                      </span>
+                      {p.name}
+                    </Link>
+                    <HealthBadge health={hs.health} />
+                  </div>
+                  <p className="text-xs" style={{ color: 'var(--ink-secondary)' }}>{p.summary}</p>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    <span>{hs.totalTasks === 0 ? 'No tasks yet' : `${hs.doneTasks}/${hs.totalTasks} done`}</span>
+                    <span>{p.actorProjectRole ? PROJECT_ROLE_LABELS[p.actorProjectRole] : 'Workspace member'}</span>
+                    {hs.blockedCount > 0 ? <span style={{ color: 'var(--status-danger-text)' }}>{hs.blockedCount} blocked</span> : null}
+                    {hs.overdueCount > 0 ? <span style={{ color: 'var(--status-warn-text)' }}>{hs.overdueCount} overdue</span> : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      <ModalDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="Create Project"
+        description="Only workspace Admins and Leads can create new projects."
+      >
+        <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
+          {formError ? (
+            <div className="p-3 rounded text-xs" role="alert" style={{ backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)', border: '1px solid var(--status-danger-border)' }}>
+              {formError}
+            </div>
+          ) : null}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="cp-key" className="block text-xs font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
+                Key (2-8 chars) *
+              </label>
+              <input
+                id="cp-key"
+                required
+                minLength={2}
+                maxLength={8}
+                placeholder="OPS"
+                value={key}
+                onChange={(e) => setKey(e.target.value.toUpperCase())}
+                className="cadence-input w-full font-mono-tabular uppercase"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="cp-name" className="block text-xs font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
+                Project Name *
+              </label>
+              <input
+                id="cp-name"
+                required
+                minLength={2}
+                maxLength={80}
+                placeholder="Billing Reconciliation"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="cadence-input w-full"
+              />
+            </div>
+          </div>
+          <div>
+            <label htmlFor="cp-summary" className="block text-xs font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
+              Summary *
+            </label>
+            <textarea
+              id="cp-summary"
+              required
+              minLength={4}
+              maxLength={400}
+              rows={3}
+              placeholder="Scope and delivery outcome"
+              value={summary}
+              onChange={(e) => setSummary(e.target.value)}
+              className="cadence-input w-full"
+            />
+          </div>
+          <div>
+            <label htmlFor="cp-date" className="block text-xs font-medium mb-1" style={{ color: 'var(--ink-secondary)' }}>
+              Target Date
+            </label>
+            <input
+              id="cp-date"
+              type="date"
+              value={targetDate}
+              onChange={(e) => setTargetDate(e.target.value)}
+              className="cadence-input w-full sm:w-56"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2" style={{ borderTop: '1px solid var(--border-default)' }}>
+            <button type="button" onClick={() => setCreateOpen(false)} className="cadence-btn-secondary">
+              Cancel
+            </button>
+            <button type="submit" disabled={submitting} className="cadence-btn-primary">
+              {submitting ? 'Creating...' : 'Create Project'}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+    </div>
+  );
+}

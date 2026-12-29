@@ -1,0 +1,59 @@
+# Dependencies and package-manager cache
+/node_modules/
+/.pnp
+.pnp.*
+.pnpm-store/
+.npm/
+
+# Next.js and deployment output
+/.next/
+/out/
+/build/
+/dist/
+/.vercel/
+/.turbo/
+next-env.d.ts
+*.tsbuildinfo
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Local state, databases and Supabase CLI state
+/.data/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+/supabase/.temp/
+/supabase/.branches/
+
+# Test results and tooling cache
+/coverage/
+/.nyc_output/
+/test-results/
+/playwright-report/
+/.cache/
+.eslintcache
+*.log
+
+# Local IDE and assistant workspace files
+/.agent/
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
